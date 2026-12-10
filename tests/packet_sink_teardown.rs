@@ -338,9 +338,20 @@ fn abort_during_final_delivery_fires_no_terminal_callback() {
     })
     .build();
 
-    // The second chain is INFINITE and realtime-paced: its container muxer
-    // is guaranteed alive whenever the abort lands, and its teardown always
-    // crosses the trailer gate, whose abort branch acknowledges the store.
+    let (probe_live_tx, probe_live_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let mut probe_signaled = false;
+    let probe_output = Output::new_by_write_callback(move |buf| {
+        if !probe_signaled && !buf.is_empty() {
+            probe_signaled = true;
+            let _ = probe_live_tx.try_send(());
+        }
+        buf.len() as i32
+    })
+    .set_format("s16le")
+    .set_format_opt("flush_packets", "1")
+    .set_audio_codec("pcm_s16le")
+    .add_stream_map("1:a");
+
     let scheduler = FfmpegContext::builder()
         .input(Input::from("sine=frequency=440:duration=1").set_format("lavfi"))
         .input(
@@ -353,12 +364,7 @@ fn abort_during_final_delivery_fires_no_terminal_callback() {
                 .set_audio_codec("aac")
                 .add_stream_map("0:a"),
         )
-        .output(
-            Output::from("abort-probe.null")
-                .set_format("null")
-                .set_audio_codec("pcm_s16le")
-                .add_stream_map("1:a"),
-        )
+        .output(probe_output)
         .build()
         .unwrap()
         .start()
@@ -367,6 +373,9 @@ fn abort_during_final_delivery_fires_no_terminal_callback() {
     abort_request_rx
         .recv_timeout(Duration::from_secs(20))
         .expect("delivery never reached the abort point");
+    probe_live_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("probe container muxer never entered its live write loop");
     // abort() consumes the scheduler and BLOCKS until every worker exits
     // (RunningGuard's drop) — the held callback would deadlock it on this
     // thread, so it runs on a helper. Its ABORT store is its first action;
