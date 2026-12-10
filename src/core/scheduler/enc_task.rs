@@ -1412,7 +1412,7 @@ fn enc_open(
                 if ret < 0 {
                     return Err(OpenEncoder(
                         OpenEncoderOperationError::FrameSideDataCloneError(
-                            OpenEncoderError::OutOfMemory,
+                            OpenEncoderError::from(ret),
                         ),
                     ));
                 }
@@ -1433,7 +1433,7 @@ fn enc_open(
                     if ret < 0 {
                         return Err(OpenEncoder(
                             OpenEncoderOperationError::FrameSideDataCloneError(
-                                OpenEncoderError::OutOfMemory,
+                                OpenEncoderError::from(ret),
                             ),
                         ));
                     }
@@ -1466,7 +1466,7 @@ fn enc_open(
                 if ret < 0 {
                     return Err(OpenEncoder(
                         OpenEncoderOperationError::ChannelLayoutCopyError(
-                            OpenEncoderError::OutOfMemory,
+                            OpenEncoderError::from(ret),
                         ),
                     ));
                 }
@@ -1582,9 +1582,9 @@ fn enc_open(
         };
         let ret = hw_device_setup_for_encode(enc_ctx, frames_ref);
         if ret < 0 {
-            error!("Encoding hardware device setup failed");
+            error!("Encoding hardware device setup failed: {}", av_err2str(ret));
             return Err(OpenEncoder(OpenEncoderOperationError::HwSetupError(
-                OpenEncoderError::OutOfMemory,
+                OpenEncoderError::from(ret),
             )));
         }
 
@@ -1594,7 +1594,7 @@ fn enc_open(
                 error!("Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.");
             }
             return Err(OpenEncoder(OpenEncoderOperationError::CodecOpenError(
-                OpenEncoderError::OutOfMemory,
+                OpenEncoderError::from(ret),
             )));
         }
 
@@ -1610,7 +1610,7 @@ fn enc_open(
         if ret < 0 {
             error!("Error initializing the output stream codec context.");
             return Err(OpenEncoder(
-                OpenEncoderOperationError::CodecParametersError(OpenEncoderError::OutOfMemory),
+                OpenEncoderOperationError::CodecParametersError(OpenEncoderError::from(ret)),
             ));
         }
 

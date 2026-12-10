@@ -144,3 +144,44 @@ fn subtitle_stream_with_no_cues_in_range_still_muxes() {
         "the subtitle stream must be present in the output"
     );
 }
+
+#[test]
+fn avcodec_open2_error_preserves_ffmpeg_error_code() {
+    use ez_ffmpeg::error::{Error, OpenEncoderError, OpenEncoderOperationError};
+
+    let out = tmp_path("enc_open_invalid_fps.ts");
+    let result = wait_with_watchdog(
+        FfmpegContext::builder()
+            .input(Input::from("color=c=black:s=160x120:r=7").set_format("lavfi"))
+            .output(
+                Output::from(out.as_str())
+                    .set_format("mpegts")
+                    .set_video_codec("mpeg2video")
+                    .set_framerate(7, 1)
+                    .set_max_video_frames(7),
+            )
+            .build()
+            .expect("build invalid mpeg2 framerate")
+            .start()
+            .expect("start invalid mpeg2 framerate"),
+        60,
+        "avcodec_open2 invalid framerate",
+    );
+
+    match result {
+        Err(Error::OpenEncoder(OpenEncoderOperationError::CodecOpenError(err))) => {
+            assert!(
+                !matches!(err, OpenEncoderError::OutOfMemory),
+                "avcodec_open2 rejection for invalid framerate must not be misreported as OutOfMemory, got {err:?}"
+            );
+            assert!(
+                matches!(
+                    err,
+                    OpenEncoderError::InvalidArgument | OpenEncoderError::UnknownError(_)
+                ),
+                "expected InvalidArgument (or raw FFmpeg error), got {err:?}"
+            );
+        }
+        other => panic!("expected OpenEncoder(CodecOpenError(_)), got {other:?}"),
+    }
+}
