@@ -135,6 +135,98 @@ const MATRIX_CHANGED: i32 = 1 << 2;
 #[cfg(ffmpeg_8_0)]
 const DOWNMIX_CHANGED: i32 = 1 << 3;
 const HWACCEL_CHANGED: i32 = 1 << 4;
+#[cfg(not(docsrs))]
+unsafe fn resolve_regular_yuv_sw_format(frame: *const AVFrame) -> Option<AVPixelFormat> {
+    let raw_fmt = (*frame).format;
+    let desc = crate::util::format_convert::pix_fmt_desc_from_raw(raw_fmt)?;
+    let (sw_fmt, sw_desc) = if desc.flags & AV_PIX_FMT_FLAG_HWACCEL as u64 != 0 {
+        let hw_ctx = (*frame).hw_frames_ctx;
+        if hw_ctx.is_null() || (*hw_ctx).data.is_null() {
+            return None;
+        }
+        let sw_fmt = (*((*hw_ctx).data as *const ffmpeg_sys_next::AVHWFramesContext)).sw_format;
+        let sw_desc = crate::util::format_convert::pix_fmt_desc_from_raw(sw_fmt as i32)?;
+        (sw_fmt, sw_desc)
+    } else {
+        let fmt = crate::util::format_convert::pix_fmt_from_raw(raw_fmt)?;
+        (fmt, desc)
+    };
+
+    if sw_desc.nb_components < 3 {
+        return None;
+    }
+    let non_yuv_flags = (ffmpeg_sys_next::AV_PIX_FMT_FLAG_RGB
+        | ffmpeg_sys_next::AV_PIX_FMT_FLAG_PAL
+        | ffmpeg_sys_next::AV_PIX_FMT_FLAG_XYZ
+        | ffmpeg_sys_next::AV_PIX_FMT_FLAG_FLOAT) as u64;
+    if sw_desc.flags & non_yuv_flags != 0 {
+        return None;
+    }
+    Some(sw_fmt)
+}
+
+#[cfg(not(docsrs))]
+fn is_forced_full_range_yuv(fmt: AVPixelFormat) -> bool {
+    matches!(
+        fmt,
+        AVPixelFormat::AV_PIX_FMT_YUVJ420P
+            | AVPixelFormat::AV_PIX_FMT_YUVJ422P
+            | AVPixelFormat::AV_PIX_FMT_YUVJ444P
+            | AVPixelFormat::AV_PIX_FMT_YUVJ440P
+            | AVPixelFormat::AV_PIX_FMT_YUVJ411P
+    )
+}
+
+#[cfg(not(docsrs))]
+unsafe fn normalize_unspecified_color_metadata(ifp: &InputFilterParameter, frame: *mut AVFrame) {
+    if !ifp.opts.normalize_unspecified_color || ifp.media_type != AVMEDIA_TYPE_VIDEO {
+        return;
+    }
+    let needs_cs = (*frame).colorspace == AVCOL_SPC_UNSPECIFIED;
+    let needs_range = (*frame).color_range == AVCOL_RANGE_UNSPECIFIED;
+    if !needs_cs && !needs_range {
+        return;
+    }
+    let Some(sw_fmt) = resolve_regular_yuv_sw_format(frame) else {
+        return;
+    };
+
+    let fallback_ptr = ifp.opts.fallback.as_ptr();
+    if needs_cs {
+        let stream_cs = if fallback_ptr.is_null() {
+            AVCOL_SPC_UNSPECIFIED
+        } else {
+            (*fallback_ptr).colorspace
+        };
+        (*frame).colorspace = if stream_cs != AVCOL_SPC_UNSPECIFIED {
+            stream_cs
+        } else if ifp.color_space != AVCOL_SPC_UNSPECIFIED {
+            ifp.color_space
+        } else {
+            crate::core::frame_export::guard::guessed_colorspace((*frame).height)
+        };
+    }
+
+    if needs_range {
+        if is_forced_full_range_yuv(sw_fmt) {
+            (*frame).color_range = AVColorRange::AVCOL_RANGE_JPEG;
+        } else {
+            let stream_range = if fallback_ptr.is_null() {
+                AVCOL_RANGE_UNSPECIFIED
+            } else {
+                (*fallback_ptr).color_range
+            };
+            (*frame).color_range = if stream_range != AVCOL_RANGE_UNSPECIFIED {
+                stream_range
+            } else if ifp.color_range != AVCOL_RANGE_UNSPECIFIED {
+                ifp.color_range
+            } else {
+                AVColorRange::AVCOL_RANGE_MPEG
+            };
+        }
+    }
+}
+
 #[cfg(docsrs)]
 pub(super) unsafe fn fg_send_frame(
     fg_index: usize,
@@ -163,6 +255,7 @@ pub(super) unsafe fn fg_send_frame(
     frame_pool: &ObjPool<Frame>,
 ) -> crate::error::Result<()> {
     let frame = frame_box.frame.as_mut_ptr();
+    normalize_unspecified_color_metadata(&ifps[input_filter_index], frame);
     let mut need_reinit = 0;
 
     let ifp = &ifps[input_filter_index];
@@ -227,10 +320,9 @@ pub(super) unsafe fn fg_send_frame(
         }
     }
 
-    // Always allow reinit
-    /*if !graph.is_null() && !(ifp.opts.flags & IFILTER_FLAG_REINIT){
+    if graph.is_some() && (ifp.opts.flags & IFILTER_FLAG_REINIT) == 0 {
         need_reinit = 0;
-    }*/
+    }
 
     if (ifp.hw_frames_ctx.is_null() != (*frame).hw_frames_ctx.is_null())
         || (!ifp.hw_frames_ctx.is_null()
@@ -241,6 +333,15 @@ pub(super) unsafe fn fg_send_frame(
 
     // Reinitialize if needed
     if need_reinit != 0 || graph.is_none() {
+        if ifps[input_filter_index].opts.framerate.num <= 0
+            || ifps[input_filter_index].opts.framerate.den <= 0
+        {
+            if let Some(fr) = frame_box.frame_data.framerate {
+                if fr.num > 0 && fr.den > 0 {
+                    ifps[input_filter_index].opts.framerate = fr;
+                }
+            }
+        }
         ifilter_parameters_from_frame(&mut ifps[input_filter_index], frame, media_type)?;
 
         if !ifilter_has_all_input_formats(ifps) {
@@ -547,14 +648,12 @@ unsafe fn fg_output_step(
         return 0;
     }
 
-    // Choose the output timebase the first time we get a frame, then lock
-    // it: re-choosing after a reconfig would shift all downstream
-    // timestamps (ffmpeg_filter.c:2527-2528; locked at :2190).
+    (*frame.as_mut_ptr()).time_base = av_buffersink_get_time_base(ofp.filter);
+
     if !ofp.tb_out_locked {
         choose_out_timebase(ofp, &frame);
         ofp.tb_out_locked = true;
     }
-    (*frame.as_mut_ptr()).time_base = av_buffersink_get_time_base(ofp.filter);
 
     /*if !fgp.is_meta {
 
@@ -658,14 +757,16 @@ pub(super) unsafe fn fg_output_frame(
 
     let mut nb_frames = if !frame_is_null(&frame) { 1 } else { 0 };
     let mut nb_frames_prev = 0;
+    let has_video_sync =
+        ofp.media_type == AVMEDIA_TYPE_VIDEO && ofp.opts.vsync_method.is_some();
 
-    if ofp.media_type == AVMEDIA_TYPE_VIDEO && (!frame_is_null(&frame) || ofp.got_frame) {
+    if has_video_sync && (!frame_is_null(&frame) || ofp.got_frame) {
         unsafe { video_sync_process(ofp, frame.as_mut_ptr(), &mut nb_frames, &mut nb_frames_prev) };
     }
 
     let frame_prev = &ofp.fpsconv_context.last_frame;
     for i in 0..nb_frames {
-        let frame_out = if ofp.media_type == AVMEDIA_TYPE_VIDEO {
+        let frame_out = if has_video_sync {
             let frame_in = if i < nb_frames_prev && !(*frame_prev.as_ptr()).buf[0].is_null() {
                 frame_prev
             } else {
@@ -691,6 +792,12 @@ pub(super) unsafe fn fg_output_frame(
                 ofp.fpsconv_context.dropped_keyframe = false;
             }
 
+            out
+        } else if ofp.media_type == AVMEDIA_TYPE_VIDEO {
+            let Ok(mut out) = frame_pool.get() else {
+                return AVERROR(ffmpeg_sys_next::ENOMEM);
+            };
+            av_frame_move_ref(out.as_mut_ptr(), frame.as_mut_ptr());
             out
         } else {
             // let frame = frame;
@@ -732,10 +839,11 @@ pub(super) unsafe fn fg_output_frame(
 
         // send the frame to consumers
         if let Some(dst) = ofp.dst.as_ref() {
-            let framerate = if ofp.opts.framerate.den == 0 {
-                None
+            let fr = ofp.fpsconv_context.framerate;
+            let framerate = if fr.num > 0 && fr.den > 0 {
+                Some(fr)
             } else {
-                Some(ofp.opts.framerate)
+                None
             };
 
             let frame_box = FrameBox {
@@ -766,7 +874,7 @@ pub(super) unsafe fn fg_output_frame(
             }
         }
 
-        if ofp.media_type == AVMEDIA_TYPE_VIDEO {
+        if has_video_sync {
             ofp.fpsconv_context.frame_number += 1;
             ofp.next_pts += 1;
 
@@ -783,14 +891,10 @@ pub(super) unsafe fn fg_output_frame(
     // correctly distinguishes a real input frame from a null EOF marker.
     let frame_is_null = frame_is_null(&frame);
     if !frame_is_null {
-        if ofp.media_type == AVMEDIA_TYPE_VIDEO {
+        if has_video_sync {
             let frame_prev = std::mem::replace(&mut ofp.fpsconv_context.last_frame, frame);
             frame_pool.release(frame_prev);
         } else {
-            // Audio (and any non-video) sink frame: the buffers were moved into
-            // the sent shell via av_frame_move_ref, leaving `frame` an empty
-            // (unref'd) shell — return it to the pool instead of Drop-freeing it
-            // every output frame (alloc-05).
             frame_pool.release(frame);
         }
     }
@@ -1369,5 +1473,214 @@ mod per_output_got_frame_tests {
         );
         assert!(rx.try_recv().is_err(), "no init dummy must be emitted");
         assert!(ofp.eof, "close_output must mark the output EOF");
+    }
+
+    fn alloc_raw_video_frame(
+        fmt: AVPixelFormat,
+        width: i32,
+        height: i32,
+        cs: AVColorSpace,
+        range: AVColorRange,
+    ) -> Frame {
+        // SAFETY: Fresh AVFrame allocated via av_frame_alloc with plain scalar fields written
+        // and owned by `Frame::wrap` so Drop frees it.
+        unsafe {
+            let p = av_frame_alloc();
+            assert!(!p.is_null());
+            (*p).format = fmt as i32;
+            (*p).width = width;
+            (*p).height = height;
+            (*p).colorspace = cs;
+            (*p).color_range = range;
+            Frame::wrap(p)
+        }
+    }
+
+    fn make_video_ifp(
+        normalize: bool,
+        fallback_cs: AVColorSpace,
+        fallback_range: AVColorRange,
+        last_cs: AVColorSpace,
+        last_range: AVColorRange,
+    ) -> InputFilterParameter {
+        let fallback = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            1280,
+            720,
+            fallback_cs,
+            fallback_range,
+        );
+        let mut opts = InputFilterOptions::new(fallback);
+        opts.normalize_unspecified_color = normalize;
+        let mut ifp = InputFilterParameter::new(0, "v0".to_string(), AVMEDIA_TYPE_VIDEO, opts);
+        ifp.color_space = last_cs;
+        ifp.color_range = last_range;
+        ifp
+    }
+
+    fn run_normalize(ifp: &InputFilterParameter, frame: &mut Frame) -> (AVColorSpace, AVColorRange) {
+        // SAFETY: `frame` is a live owned AVFrame allocated by `alloc_raw_video_frame`
+        // with exclusive `&mut` access on this thread; `ifp.opts.fallback` is owned by `ifp`.
+        unsafe {
+            normalize_unspecified_color_metadata(ifp, frame.as_mut_ptr());
+            ((*frame.as_ptr()).colorspace, (*frame.as_ptr()).color_range)
+        }
+    }
+
+    #[test]
+    fn normalize_unspecified_color_is_noop_when_disabled() {
+        let ifp = make_video_ifp(
+            false,
+            AVColorSpace::AVCOL_SPC_BT709,
+            AVColorRange::AVCOL_RANGE_MPEG,
+            AVColorSpace::AVCOL_SPC_BT709,
+            AVColorRange::AVCOL_RANGE_MPEG,
+        );
+        let mut frame = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            1280,
+            720,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        assert_eq!(
+            run_normalize(&ifp, &mut frame),
+            (AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED)
+        );
+    }
+
+    #[test]
+    fn normalize_unspecified_color_respects_priority_and_preserves_explicit_tags() {
+        let ifp_stream = make_video_ifp(
+            true,
+            AVColorSpace::AVCOL_SPC_BT709,
+            AVColorRange::AVCOL_RANGE_JPEG,
+            AVColorSpace::AVCOL_SPC_SMPTE170M,
+            AVColorRange::AVCOL_RANGE_MPEG,
+        );
+        let mut f1 = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            320,
+            240,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        assert_eq!(
+            run_normalize(&ifp_stream, &mut f1),
+            (AVColorSpace::AVCOL_SPC_BT709, AVColorRange::AVCOL_RANGE_JPEG)
+        );
+
+        let ifp_prev = make_video_ifp(
+            true,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+            AVColorSpace::AVCOL_SPC_SMPTE170M,
+            AVColorRange::AVCOL_RANGE_JPEG,
+        );
+        let mut f2 = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            1920,
+            1080,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        assert_eq!(
+            run_normalize(&ifp_prev, &mut f2),
+            (
+                AVColorSpace::AVCOL_SPC_SMPTE170M,
+                AVColorRange::AVCOL_RANGE_JPEG
+            )
+        );
+
+        let ifp_guess = make_video_ifp(
+            true,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        let mut hd = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            1080,
+            1920,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        let mut sd = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            640,
+            480,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        let mut explicit = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUV420P,
+            1920,
+            1080,
+            AVColorSpace::AVCOL_SPC_SMPTE170M,
+            AVColorRange::AVCOL_RANGE_JPEG,
+        );
+        assert_eq!(
+            run_normalize(&ifp_guess, &mut hd),
+            (AVColorSpace::AVCOL_SPC_BT709, AVColorRange::AVCOL_RANGE_MPEG)
+        );
+        assert_eq!(
+            run_normalize(&ifp_guess, &mut sd),
+            (
+                AVColorSpace::AVCOL_SPC_SMPTE170M,
+                AVColorRange::AVCOL_RANGE_MPEG
+            )
+        );
+        assert_eq!(
+            run_normalize(&ifp_guess, &mut explicit),
+            (
+                AVColorSpace::AVCOL_SPC_SMPTE170M,
+                AVColorRange::AVCOL_RANGE_JPEG
+            )
+        );
+    }
+
+    #[test]
+    fn normalize_unspecified_color_handles_yuvj_and_skips_rgb_and_gray() {
+        let ifp = make_video_ifp(
+            true,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        let mut yuvj = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_YUVJ420P,
+            1280,
+            720,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        let mut rgb = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_RGB24,
+            1280,
+            720,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        let mut gray = alloc_raw_video_frame(
+            AVPixelFormat::AV_PIX_FMT_GRAY8,
+            1280,
+            720,
+            AVCOL_SPC_UNSPECIFIED,
+            AVCOL_RANGE_UNSPECIFIED,
+        );
+        assert_eq!(
+            run_normalize(&ifp, &mut yuvj),
+            (AVColorSpace::AVCOL_SPC_BT709, AVColorRange::AVCOL_RANGE_JPEG)
+        );
+        assert_eq!(
+            run_normalize(&ifp, &mut rgb),
+            (AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED)
+        );
+        assert_eq!(
+            run_normalize(&ifp, &mut gray),
+            (AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED)
+        );
     }
 }

@@ -1,5 +1,7 @@
 use crate::core::context::filter_graph::FilterGraph;
 use crate::core::context::input_filter::{InputFilterOptions, IFILTER_FLAG_AUTOROTATE};
+#[cfg(not(docsrs))]
+use crate::core::context::input_filter::IFILTER_FLAG_REINIT;
 use crate::core::context::obj_pool::ObjPool;
 use crate::core::context::output::VSyncMethod;
 use crate::core::context::output::VSyncMethod::{VsyncCfr, VsyncVscfr};

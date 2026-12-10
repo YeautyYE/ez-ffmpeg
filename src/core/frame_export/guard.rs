@@ -55,7 +55,7 @@ pub(crate) fn is_hdr(
 /// (`height >= 720`) are assumed BT.709, everything smaller BT.601
 /// (SMPTE 170M — swscale selects the same coefficients for all 601-family
 /// tags).
-fn guessed_colorspace(height: i32) -> AVColorSpace {
+pub(crate) fn guessed_colorspace(height: i32) -> AVColorSpace {
     if height >= 720 {
         AVColorSpace::AVCOL_SPC_BT709
     } else {

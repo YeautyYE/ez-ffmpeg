@@ -3,7 +3,9 @@ use crate::core::context::ffmpeg_context_builder::FfmpegContextBuilder;
 use crate::core::context::filter_complex::FilterComplex;
 use crate::core::context::filter_graph::FilterGraph;
 use crate::core::context::input::Input;
-use crate::core::context::input_filter::{InputFilter, IFILTER_FLAG_AUTOROTATE};
+use crate::core::context::input_filter::{
+    InputFilter, IFILTER_FLAG_AUTOROTATE, IFILTER_FLAG_REINIT,
+};
 use crate::core::context::muxer::Muxer;
 use crate::core::context::output::{ExpandedStreamMap, Output};
 use crate::core::context::output_filter::{
@@ -417,6 +419,10 @@ fn split_frame_push_inputs(
             find_stream_info,
             find_stream_info_codec_opts,
             autorotate,
+            reinit_filter,
+            video_reinit_filter,
+            audio_reinit_filter,
+            normalize_unspecified_color,
             ts_scale,
             framerate,
             #[cfg(feature = "http-input")]
@@ -512,6 +518,18 @@ fn split_frame_push_inputs(
         }
         if autorotate.is_some() {
             reject("set_autorotate")?;
+        }
+        if reinit_filter.is_some() {
+            reject("set_reinit_filter")?;
+        }
+        if video_reinit_filter.is_some() {
+            reject("set_video_reinit_filter")?;
+        }
+        if audio_reinit_filter.is_some() {
+            reject("set_audio_reinit_filter")?;
+        }
+        if normalize_unspecified_color.is_some() {
+            reject("set_normalize_unspecified_color")?;
         }
         if ts_scale.is_some() {
             reject("set_ts_scale")?;
@@ -890,9 +908,21 @@ mod tests {
             graphs[1].inputs[0].bound,
             "the cross-connected pad must be marked bound"
         );
+        assert_ne!(
+            graphs[1].inputs[0].opts.flags
+                & crate::core::context::input_filter::IFILTER_FLAG_REINIT,
+            0,
+            "cross-connected consumer pad must retain IFILTER_FLAG_REINIT"
+        );
         assert!(
             !graphs[1].inputs[1].bound,
             "unrelated pads must stay unbound"
+        );
+        assert_eq!(
+            graphs[1].inputs[1].opts.flags
+                & crate::core::context::input_filter::IFILTER_FLAG_REINIT,
+            0,
+            "unrelated pads must not gain IFILTER_FLAG_REINIT before binding"
         );
     }
 

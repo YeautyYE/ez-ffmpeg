@@ -63,6 +63,16 @@ pub(crate) struct Demuxer {
     /// FFmpeg source: `ffmpeg_demux.c:1270`, `ffmpeg_filter.c:1744-1778` (FFmpeg 7.x)
     pub(crate) autorotate: bool,
 
+    /// Reinitialize filtergraph on input frame parameter changes.
+    /// Default is true (enabled).
+    ///
+    /// FFmpeg CLI: `-reinit_filter 0/1`, `-reinit_filter:v 0/1`, `-reinit_filter:a 0/1`
+    /// FFmpeg source: `ffmpeg_demux.c`, `ffmpeg_filter.c` (`IFILTER_FLAG_REINIT`)
+    pub(crate) reinit_filter: bool,
+    pub(crate) video_reinit_filter: bool,
+    pub(crate) audio_reinit_filter: bool,
+    pub(crate) normalize_unspecified_color: bool,
+
     /// Timestamp scale factor for pts/dts values.
     /// Default is 1.0 (no scaling).
     ///
@@ -120,6 +130,14 @@ impl Demuxer {
             .map_or(std::ptr::null_mut(), |fc| unsafe { fc.as_ptr() })
     }
 
+    pub(crate) fn reinit_filter_for(&self, media_type: AVMediaType) -> bool {
+        match media_type {
+            AVMEDIA_TYPE_VIDEO => self.video_reinit_filter,
+            AVMEDIA_TYPE_AUDIO => self.audio_reinit_filter,
+            _ => self.reinit_filter,
+        }
+    }
+
     pub(crate) fn new(
         url: String,
         in_fmt_ctx: FormatContext,
@@ -141,6 +159,10 @@ impl Demuxer {
         hwaccel_output_format: Option<String>,
         copy_ts: bool,
         autorotate: bool,
+        reinit_filter: bool,
+        video_reinit_filter: bool,
+        audio_reinit_filter: bool,
+        normalize_unspecified_color: bool,
         ts_scale: f64,
         framerate: AVRational,
         log_level_offset: i32,
@@ -178,6 +200,10 @@ impl Demuxer {
             stream_loop,
             copy_ts,
             autorotate,
+            reinit_filter,
+            video_reinit_filter,
+            audio_reinit_filter,
+            normalize_unspecified_color,
             ts_scale,
             framerate,
             #[cfg(windows)]

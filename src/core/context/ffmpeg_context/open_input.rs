@@ -552,6 +552,10 @@ unsafe fn open_input_file(
     let audio_codec_opts = convert_options(input.audio_codec_opts.clone())?;
     let subtitle_codec_opts = convert_options(input.subtitle_codec_opts.clone())?;
 
+    let reinit_filter = input.reinit_filter.unwrap_or(true);
+    let video_reinit_filter = input.video_reinit_filter.unwrap_or(reinit_filter);
+    let audio_reinit_filter = input.audio_reinit_filter.unwrap_or(reinit_filter);
+
     let demux = Demuxer::new(
         url,
         fc,
@@ -573,6 +577,10 @@ unsafe fn open_input_file(
         input.hwaccel_output_format.clone(),
         copy_ts,
         input.autorotate.unwrap_or(true), // Default to true (enabled)
+        reinit_filter,
+        video_reinit_filter,
+        audio_reinit_filter,
+        input.normalize_unspecified_color.unwrap_or(false),
         input.ts_scale.unwrap_or(1.0),    // Default to 1.0 (no scaling)
         match input.framerate {
             // Default to {0, 0} (use packet duration)

@@ -99,6 +99,7 @@ pub(super) fn bind_fg_inputs_by_fg(filter_graphs: &mut Vec<FilterGraph>) -> Resu
                     // Mark the pad so fg_complex_bind_input does not bind it
                     // to a demuxer stream on top of this connection.
                     filter_graphs[i].inputs[input_pad_idx].bound = true;
+                    filter_graphs[i].inputs[input_pad_idx].opts.flags |= IFILTER_FLAG_REINIT;
 
                     break 'outer;
                 }
@@ -287,6 +288,7 @@ pub(super) fn ifilter_bind_frame_source(
     // No demuxer stream may be bound on top of this pad; the scheduler-input
     // slot (SchNode::Filter.inputs[input_index]) stays the pre-sized None
     // hole, which the input controller treats as "no demuxer to unchoke".
+    input_filter.opts.flags |= IFILTER_FLAG_REINIT;
     input_filter.bound = true;
 
     let (sender, _finished_flag_list) = filter_graph.get_src_sender();
@@ -397,6 +399,10 @@ pub(super) fn ifilter_bind_ist(
         if demux.autorotate {
             input_filter.opts.flags |= IFILTER_FLAG_AUTOROTATE;
         }
+        if demux.reinit_filter_for((*dec_ctx).codec_type) {
+            input_filter.opts.flags |= IFILTER_FLAG_REINIT;
+        }
+        input_filter.opts.normalize_unspecified_color = demux.normalize_unspecified_color;
 
         let tsoffset = if demux.copy_ts {
             let mut tsoffset = if demux.start_time_us.is_some() {

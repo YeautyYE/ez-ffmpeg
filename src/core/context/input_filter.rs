@@ -34,7 +34,6 @@ impl InputFilter {
 }
 
 pub(crate) const IFILTER_FLAG_AUTOROTATE: u32 = 1 << 0;
-#[allow(dead_code)]
 pub(crate) const IFILTER_FLAG_REINIT: u32 = 1 << 1;
 #[allow(dead_code)]
 pub(crate) const IFILTER_FLAG_CFR: u32 = 1 << 2;
@@ -60,6 +59,7 @@ pub(crate) struct InputFilterOptions {
     pub(crate) sub2video_height: i32,
 
     pub(crate) flags: u32,
+    pub(crate) normalize_unspecified_color: bool,
 
     pub(crate) fallback: Frame,
 }
@@ -78,6 +78,7 @@ impl InputFilterOptions {
             sub2video_width: 0,
             sub2video_height: 0,
             flags: 0,
+            normalize_unspecified_color: false,
             fallback,
         }
     }
@@ -94,6 +95,7 @@ impl InputFilterOptions {
             sub2video_width: 0,
             sub2video_height: 0,
             flags: 0,
+            normalize_unspecified_color: false,
             fallback: null_frame(),
         }
     }
@@ -169,6 +171,7 @@ mod tests {
         let opts = InputFilterOptions::empty();
         assert_eq!(opts.flags, 0);
         assert_eq!(opts.flags & IFILTER_FLAG_AUTOROTATE, 0);
+        assert_eq!(opts.flags & IFILTER_FLAG_REINIT, 0);
     }
 
     #[test]
@@ -216,5 +219,61 @@ mod tests {
         // autorotate=false should preserve all flags (including AUTOROTATE)
         let result = apply_autorotate_flag(all_flags, false);
         assert_eq!(result, all_flags);
+    }
+
+    fn apply_reinit_flag(flags: u32, reinit_filter: bool) -> u32 {
+        if reinit_filter {
+            flags | IFILTER_FLAG_REINIT
+        } else {
+            flags
+        }
+    }
+
+    #[test]
+    fn reinit_true_sets_flag() {
+        let result = apply_reinit_flag(0u32, true);
+        assert_eq!(result & IFILTER_FLAG_REINIT, IFILTER_FLAG_REINIT);
+    }
+
+    #[test]
+    fn reinit_false_does_not_set_flag() {
+        let result = apply_reinit_flag(0u32, false);
+        assert_eq!(result & IFILTER_FLAG_REINIT, 0);
+    }
+
+    #[test]
+    fn reinit_preserves_other_flags() {
+        let flags = IFILTER_FLAG_AUTOROTATE | IFILTER_FLAG_CFR;
+
+        let enabled = apply_reinit_flag(flags, true);
+        assert_eq!(enabled & IFILTER_FLAG_REINIT, IFILTER_FLAG_REINIT);
+        assert_eq!(enabled & IFILTER_FLAG_AUTOROTATE, IFILTER_FLAG_AUTOROTATE);
+        assert_eq!(enabled & IFILTER_FLAG_CFR, IFILTER_FLAG_CFR);
+
+        let disabled = apply_reinit_flag(flags, false);
+        assert_eq!(disabled & IFILTER_FLAG_REINIT, 0);
+        assert_eq!(disabled & IFILTER_FLAG_AUTOROTATE, IFILTER_FLAG_AUTOROTATE);
+        assert_eq!(disabled & IFILTER_FLAG_CFR, IFILTER_FLAG_CFR);
+    }
+
+    #[test]
+    fn reinit_flag_is_bit_1() {
+        assert_eq!(IFILTER_FLAG_REINIT, 2);
+        assert_eq!(IFILTER_FLAG_REINIT, 1 << 1);
+    }
+
+    #[test]
+    fn reinit_idempotent() {
+        let first = apply_reinit_flag(0u32, true);
+        let second = apply_reinit_flag(first, true);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn reinit_false_preserves_existing_reinit_flag() {
+        let flags = IFILTER_FLAG_AUTOROTATE | IFILTER_FLAG_REINIT;
+        let result = apply_reinit_flag(flags, false);
+        assert_eq!(result & IFILTER_FLAG_REINIT, IFILTER_FLAG_REINIT);
+        assert_eq!(result & IFILTER_FLAG_AUTOROTATE, IFILTER_FLAG_AUTOROTATE);
     }
 }

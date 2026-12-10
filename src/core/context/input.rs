@@ -315,6 +315,25 @@ pub struct Input {
     /// - Filter insertion: `ffmpeg_filter.c:1744-1778`
     pub(crate) autorotate: Option<bool>,
 
+    /// Whether to reinitialize filtergraphs when input frame parameters change.
+    ///
+    /// Input-level default (`true`, matching FFmpeg CLI `-reinit_filter 1`);
+    /// may be overridden per media type by `video_reinit_filter` and
+    /// `audio_reinit_filter`. Hardware context changes (`HWACCEL_CHANGED`)
+    /// always reconfigure regardless of these settings, matching
+    /// `fftools/ffmpeg_filter.c`.
+    pub(crate) reinit_filter: Option<bool>,
+
+    /// Video-specific override for `reinit_filter` (`-reinit_filter:v 0/1`).
+    pub(crate) video_reinit_filter: Option<bool>,
+
+    /// Audio-specific override for `reinit_filter` (`-reinit_filter:a 0/1`).
+    pub(crate) audio_reinit_filter: Option<bool>,
+
+    /// Whether to fill `AVCOL_SPC_UNSPECIFIED` / `AVCOL_RANGE_UNSPECIFIED` on
+    /// regular YUV video frames before filtergraph parameter checks (default `false`).
+    pub(crate) normalize_unspecified_color: Option<bool>,
+
     /// Timestamp scale factor for pts/dts values.
     ///
     /// This multiplier is applied to packet timestamps after ts_offset addition.
@@ -1335,6 +1354,117 @@ impl Input {
         self
     }
 
+    /// Sets whether to reinitialize filtergraphs when input frame parameters change.
+    ///
+    /// This sets the input-level default (default is `true`), which can be overridden per media
+    /// type via [`set_video_reinit_filter`](Self::set_video_reinit_filter) and
+    /// [`set_audio_reinit_filter`](Self::set_audio_reinit_filter).
+    ///
+    /// When enabled, a mid-stream change in input frame parameters
+    /// (resolution, pixel format, colorspace/color range, audio sample rate/channel layout,
+    /// display matrix, or downmix info) tears down and reconfigures the filtergraph.
+    ///
+    /// Setting this to `false` prevents mid-stream filtergraph reinitialization on those
+    /// parameter changes, which is useful when streams have harmless metadata transitions
+    /// (for example colorspace toggling between `bt709` and `unknown`) that would otherwise
+    /// reset stateful filters such as `trim` or `concat`.
+    ///
+    /// Note that initial graph creation still occurs normally, and hardware context changes
+    /// (`HWACCEL_CHANGED`) still trigger reinitialization even when set to `false`, matching
+    /// FFmpeg's `fftools/ffmpeg_filter.c`.
+    ///
+    /// # Parameters
+    /// - `reinit_filter`: `true` to allow filtergraph reinitialization (default), `false` to disable it.
+    ///
+    /// # Returns
+    /// * `Self` - allowing method chaining.
+    ///
+    /// # FFmpeg CLI equivalent
+    /// ```bash
+    /// # Disable filtergraph reinitialization on parameter changes
+    /// ffmpeg -reinit_filter 0 -i input.ts output.mp4
+    ///
+    /// # Enable filtergraph reinitialization (default)
+    /// ffmpeg -reinit_filter 1 -i input.ts output.mp4
+    /// ```
+    ///
+    /// # Example
+    /// ```rust,ignore
+    /// let input = Input::from("broadcast.ts")
+    ///     .set_reinit_filter(false);
+    /// ```
+    pub fn set_reinit_filter(mut self, reinit_filter: bool) -> Self {
+        self.reinit_filter = Some(reinit_filter);
+        self
+    }
+
+    /// Sets whether to reinitialize filtergraphs when **video** input frame parameters change.
+    ///
+    /// Aligns with FFmpeg CLI `-reinit_filter:v 0/1`. Overrides the input-level
+    /// [`set_reinit_filter`](Self::set_reinit_filter) setting for video streams; when unset,
+    /// falls back to `set_reinit_filter` or `true`.
+    ///
+    /// Initial graph creation still occurs normally, and hardware context changes
+    /// (`HWACCEL_CHANGED`) still force reinitialization even when set to `false`, matching
+    /// FFmpeg's `fftools/ffmpeg_filter.c`.
+    ///
+    /// # Parameters
+    /// - `reinit_filter`: `true` to allow video-triggered reinitialization, `false` to suppress it.
+    ///
+    /// # Returns
+    /// * `Self` - allowing method chaining.
+    ///
+    /// # FFmpeg CLI equivalent
+    /// ```bash
+    /// ffmpeg -reinit_filter:v 0 -i input.ts output.mp4
+    /// ```
+    pub fn set_video_reinit_filter(mut self, reinit_filter: bool) -> Self {
+        self.video_reinit_filter = Some(reinit_filter);
+        self
+    }
+
+    /// Sets whether to reinitialize filtergraphs when **audio** input frame parameters change.
+    ///
+    /// Aligns with FFmpeg CLI `-reinit_filter:a 0/1`. Overrides the input-level
+    /// [`set_reinit_filter`](Self::set_reinit_filter) setting for audio streams; when unset,
+    /// falls back to `set_reinit_filter` or `true`.
+    ///
+    /// # Parameters
+    /// - `reinit_filter`: `true` to allow audio-triggered reinitialization, `false` to suppress it.
+    ///
+    /// # Returns
+    /// * `Self` - allowing method chaining.
+    ///
+    /// # FFmpeg CLI equivalent
+    /// ```bash
+    /// ffmpeg -reinit_filter:a 0 -i input.ts output.mp4
+    /// ```
+    pub fn set_audio_reinit_filter(mut self, reinit_filter: bool) -> Self {
+        self.audio_reinit_filter = Some(reinit_filter);
+        self
+    }
+
+    /// Sets whether to normalize unspecified video color metadata (`AVCOL_SPC_UNSPECIFIED` /
+    /// `AVCOL_RANGE_UNSPECIFIED`) on regular YUV frames before filtergraph parameter checks.
+    ///
+    /// Default is `false`, preserving exact FFmpeg CLI behavior.
+    ///
+    /// When set to `true`, any regular YUV video frame whose `colorspace` or `color_range`
+    /// is unspecified is stamped in-place (zero-copy, no extra pipeline thread) before
+    /// filtergraph reinit checks:
+    /// - `colorspace`: stream-level tag if present, else the previously seen explicit
+    ///   colorspace, else a resolution heuristic (`height >= 720` -> `bt709`, `< 720` -> `smpte170m`).
+    /// - `color_range`: `jpeg` for forced full-range `YUVJ*` formats; otherwise stream-level
+    ///   tag if present, else the previously seen explicit range, else `mpeg` (limited/TV).
+    ///
+    /// Explicit frame tags are never overwritten, RGB/grayscale/float formats are untouched,
+    /// and mid-stream resolution or explicit colorspace changes still reconfigure the
+    /// filtergraph normally (preserving `autoscale`).
+    pub fn set_normalize_unspecified_color(mut self, enabled: bool) -> Self {
+        self.normalize_unspecified_color = Some(enabled);
+        self
+    }
+
     /// Sets a timestamp scale factor for pts/dts values.
     ///
     /// This multiplier is applied to packet timestamps after ts_offset addition.
@@ -1443,6 +1573,10 @@ impl From<Box<dyn FnMut(&mut [u8]) -> i32 + Send>> for Input {
             find_stream_info: true,
             find_stream_info_codec_opts: None,
             autorotate: None,
+            reinit_filter: None,
+            video_reinit_filter: None,
+            audio_reinit_filter: None,
+            normalize_unspecified_color: None,
             ts_scale: None,
             framerate: None,
             #[cfg(feature = "http-input")]
@@ -1484,6 +1618,10 @@ impl From<String> for Input {
             find_stream_info: true,
             find_stream_info_codec_opts: None,
             autorotate: None,
+            reinit_filter: None,
+            video_reinit_filter: None,
+            audio_reinit_filter: None,
+            normalize_unspecified_color: None,
             ts_scale: None,
             framerate: None,
             #[cfg(feature = "http-input")]
@@ -1668,5 +1806,68 @@ mod tests {
     fn set_io_buffer_size_stores_invalid_values_for_deferred_validation() {
         let input = Input::new_by_read_callback(|_| 0).set_io_buffer_size(0);
         assert_eq!(input.io_buffer_size, 0);
+    }
+
+    #[test]
+    fn reinit_filter_defaults_to_none_and_toggles() {
+        let from_url = Input::from("test.mp4");
+        assert_eq!(from_url.reinit_filter, None);
+        assert_eq!(from_url.video_reinit_filter, None);
+        assert_eq!(from_url.audio_reinit_filter, None);
+
+        let from_cb = Input::new_by_read_callback(|_| 0);
+        assert_eq!(from_cb.reinit_filter, None);
+        assert_eq!(from_cb.video_reinit_filter, None);
+        assert_eq!(from_cb.audio_reinit_filter, None);
+
+        let disabled = Input::from("test.mp4").set_reinit_filter(false);
+        assert_eq!(disabled.reinit_filter, Some(false));
+        assert_eq!(disabled.video_reinit_filter, None);
+        assert_eq!(disabled.audio_reinit_filter, None);
+
+        let enabled = disabled.set_reinit_filter(true);
+        assert_eq!(enabled.reinit_filter, Some(true));
+        assert_eq!(enabled.video_reinit_filter, None);
+        assert_eq!(enabled.audio_reinit_filter, None);
+    }
+
+    #[test]
+    fn per_media_reinit_filter_sets_and_toggles_independently() {
+        let video_only = Input::from("test.mp4").set_video_reinit_filter(false);
+        assert_eq!(video_only.reinit_filter, None);
+        assert_eq!(video_only.video_reinit_filter, Some(false));
+        assert_eq!(video_only.audio_reinit_filter, None);
+
+        let toggled_video = video_only.set_video_reinit_filter(true);
+        assert_eq!(toggled_video.video_reinit_filter, Some(true));
+        assert_eq!(toggled_video.audio_reinit_filter, None);
+
+        let audio_only = Input::from("test.mp4").set_audio_reinit_filter(false);
+        assert_eq!(audio_only.reinit_filter, None);
+        assert_eq!(audio_only.video_reinit_filter, None);
+        assert_eq!(audio_only.audio_reinit_filter, Some(false));
+
+        let both = Input::from("test.mp4")
+            .set_reinit_filter(false)
+            .set_video_reinit_filter(true)
+            .set_audio_reinit_filter(false);
+        assert_eq!(both.reinit_filter, Some(false));
+        assert_eq!(both.video_reinit_filter, Some(true));
+        assert_eq!(both.audio_reinit_filter, Some(false));
+    }
+
+    #[test]
+    fn normalize_unspecified_color_defaults_to_none_and_toggles() {
+        assert_eq!(Input::from("test.mp4").normalize_unspecified_color, None);
+        assert_eq!(
+            Input::new_by_read_callback(|_| 0).normalize_unspecified_color,
+            None
+        );
+
+        let enabled = Input::from("test.mp4").set_normalize_unspecified_color(true);
+        assert_eq!(enabled.normalize_unspecified_color, Some(true));
+
+        let disabled = enabled.set_normalize_unspecified_color(false);
+        assert_eq!(disabled.normalize_unspecified_color, Some(false));
     }
 }

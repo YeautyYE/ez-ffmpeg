@@ -150,3 +150,58 @@ fn cross_graph_fps_retimes_from_the_preserved_eof_tail() {
         "cross-graph EOF must preserve the tail time (3/15) so fps=30 emits the full 6-frame grid"
     );
 }
+
+#[test]
+fn cross_graph_video_preserves_high_timebase_timestamps_without_settb() {
+    let ts_in = tmp_path("cross_graph_90k_in.ts");
+    wait_with_watchdog(
+        FfmpegContext::builder()
+            .input(Input::from("color=c=blue:s=160x120:r=30").set_format("lavfi"))
+            .output(
+                Output::from(ts_in.as_str())
+                    .set_format("mpegts")
+                    .set_video_codec("mpeg2video")
+                    .set_max_video_frames(30),
+            )
+            .build()
+            .expect("build ts fixture")
+            .start()
+            .expect("start ts fixture"),
+        60,
+        "build 90kHz mpegts fixture",
+    )
+    .expect("ts fixture succeeded");
+
+    let out = tmp_path("cross_graph_90k_out.mp4");
+    wait_with_watchdog(
+        FfmpegContext::builder()
+            .input(Input::from(ts_in.as_str()))
+            .filter_desc("[0:v]null[mid]")
+            .filter_desc("[mid]hflip[vout]")
+            .output(
+                Output::from(out.as_str())
+                    .add_stream_map("vout")
+                    .set_video_codec("mpeg4"),
+            )
+            .build()
+            .expect("build cross-graph high-tb")
+            .start()
+            .expect("start cross-graph high-tb"),
+        60,
+        "cross-graph 90kHz video passthrough",
+    )
+    .expect("cross-graph high-tb run");
+
+    match ez_ffmpeg::stream_info::find_video_stream_info(&out)
+        .expect("probe output")
+        .expect("output video stream")
+    {
+        ez_ffmpeg::stream_info::StreamInfo::Video { nb_frames, .. } => {
+            assert_eq!(
+                nb_frames, 30,
+                "cross-graph 90kHz video must keep all 30 frames without settb workaround"
+            );
+        }
+        other => panic!("expected video stream info, got {other:?}"),
+    }
+}

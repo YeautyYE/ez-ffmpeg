@@ -119,7 +119,7 @@
 
 mod error;
 mod frame;
-mod guard;
+pub(crate) mod guard;
 mod iter;
 mod options;
 mod resolve;
