@@ -581,17 +581,31 @@ jobs:
       - name: RTMP loopback tests
         run: cargo test --features rtmp --test rtmp_loopback
 
-  platform:
+  # macOS ARM64 lanes are serialized (max-parallel: 1) so the two FFmpeg lines
+  # do not compete for the same hosted macos-15 pool and hit GitHub's 15-minute
+  # unacquired-runner cancellation under capacity constraints.
+  platform-macos:
     name: Platform (${{ matrix.platform }}, FFmpeg ${{ matrix.ffmpeg }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - runner: macos-15
             platform: macos-15-arm64
-            os: macos
+            target: aarch64-apple-darwin
+            ffmpeg: "7.1"
+            build_features: async,opengl,wgpu,rtmp,flv,subtitle,cli,http-input
+            test_features: async,rtmp,flv,subtitle,wgpu,cli,http-input
+            default_ffmpeg_features: ""
+            test_args: >-
+              --
+              --skip core::scheduler::ffmpeg_scheduler::tests::test_hwaccel
+              --skip core::scheduler::ffmpeg_scheduler::tests::test_to_stdout
+          - runner: macos-15
+            platform: macos-15-arm64
             target: aarch64-apple-darwin
             ffmpeg: "9.1"
             source_build_ffmpeg: true
@@ -602,18 +616,110 @@ jobs:
               --
               --skip core::scheduler::ffmpeg_scheduler::tests::test_hwaccel
               --skip core::scheduler::ffmpeg_scheduler::tests::test_to_stdout
-          - runner: macos-15
-            platform: macos-15-arm64
-            os: macos
-            target: aarch64-apple-darwin
-            ffmpeg: "7.1"
-            build_features: async,opengl,wgpu,rtmp,flv,subtitle,cli,http-input
-            test_features: async,rtmp,flv,subtitle,wgpu,cli,http-input
-            default_ffmpeg_features: ""
-            test_args: >-
-              --
-              --skip core::scheduler::ffmpeg_scheduler::tests::test_hwaccel
-              --skip core::scheduler::ffmpeg_scheduler::tests::test_to_stdout
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+
+      - name: Verify native Rust target
+        shell: bash
+        run: |
+          rustc -vV
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
+
+      - name: Source-build lane matches its FFmpeg label
+        if: matrix.source_build_ffmpeg == true
+        shell: bash
+        run: |
+          if ! resolved="$(cargo tree -i ffmpeg-sys-next --format '{p}' \
+                             --color never --depth 0 \
+                             | head -1 | sed 's/.* v\([0-9][0-9.]*\).*/\1/')"; then
+            echo "cargo tree failed to resolve ffmpeg-sys-next (see the error above)" >&2
+            exit 1
+          fi
+          if [ -z "$resolved" ]; then
+            echo "ffmpeg-sys-next is not in the resolved graph" >&2
+            exit 1
+          fi
+          expected_series="${{ matrix.ffmpeg }}"
+          case "$resolved" in
+            "$expected_series".*) echo "ffmpeg-sys-next $resolved selects release/$expected_series" ;;
+            *) echo "lane labels FFmpeg $expected_series but ffmpeg-sys-next $resolved would clone release/${resolved%.*} — fix the label or pin the crate" >&2; exit 1 ;;
+          esac
+
+      - name: Cache cargo sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-sources-v1-${{ hashFiles('**/Cargo.toml') }}
+
+      # ffmpeg@7 is keg-only and uses absolute Homebrew install names, so its
+      # shared libraries remain discoverable without DYLD_LIBRARY_PATH. The
+      # versioned formula tracks the latest 7.1 patch release.
+      - name: Install FFmpeg 7.1 with Homebrew
+        if: matrix.ffmpeg == '7.1'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew untap aws/tap >/dev/null 2>&1 || true
+          brew install ffmpeg@7
+          prefix="$(brew --prefix ffmpeg@7)"
+          version="$("$prefix/bin/ffmpeg" -version | sed -n 's/^ffmpeg version \([^ ]*\).*/\1/p')"
+          case "$version" in
+            7.1*) ;;
+            *) echo "Expected FFmpeg 7.1.x, found $version" >&2; exit 1 ;;
+          esac
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec
+
+      - name: Build all non-static features
+        run: cargo build --features "${{ matrix.build_features }}" --verbose
+
+      - name: Build all non-static feature tests
+        run: cargo test --lib --tests --features "${{ matrix.build_features }}" --no-run
+
+      - name: Build default crate features
+        run: cargo build ${{ matrix.default_ffmpeg_features }} --verbose
+
+      - name: Cap TCP buffer autotuning (macOS)
+        run: |
+          sudo sysctl -w net.inet.tcp.autorcvbufmax=131072
+          sudo sysctl -w net.inet.tcp.autosndbufmax=131072
+
+      - name: Run CPU-only library tests
+        run: cargo test --lib --test avoption_warnings --test build_probe --test builder_option_validation --test frame_export_test --test frame_export_uniform_test --test frame_export_audio_test --test hls_fmp4 --test video_writer --test frame_push --test rawvideo_seek_gating --test per_output_video_filter --test per_output_audio_filter --test codec_tag --test metadata --test dispositions --test autoscale --test reinit_filter --test packet_sink --test packet_sink_negative --test packet_sink_teardown --test packet_sink_unwind --test cli_emit_hardening --test hdr_to_sdr_detection --test logger_reentrancy --test packet_sink_job_failure --test http_input --test crop_detection --test custom_io_hardening --test default_tree --features "${{ matrix.test_features }}" ${{ matrix.test_args }}
+
+      - name: Crop parity bench (ignored 1080p smoke)
+        if: matrix.ffmpeg == '7.1'
+        run: cargo test --release --test crop_parity_bench --features "${{ matrix.test_features }}" -- --ignored --exact rust_on_off_letterbox_1080_smoke
+
+      - name: HDR zscale tone-map must run (macOS Homebrew)
+        if: matrix.ffmpeg == '7.1'
+        env:
+          EZ_FFMPEG_ZSCALE_MUST_RUN: 1
+        run: cargo test --test hdr_to_sdr_detection --features "${{ matrix.test_features }}" zscale
+
+      - name: Check packet-sink examples
+        run: cargo check --example packet_sink_avc --example packet_sink_aac_channel --example packet_sink_av_transport --example hdr_to_sdr --example http_input --features "${{ matrix.test_features }}"
+
+  platform:
+    name: Platform (${{ matrix.platform }}, FFmpeg ${{ matrix.ffmpeg }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - runner: windows-2025
             platform: windows-2025-x64
             os: windows
@@ -682,34 +788,6 @@ jobs:
           rustc -vV
           test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
 
-      # Every lane provisions FFmpeg itself and names its branch, EXCEPT this
-      # job's source-build lanes: `ffmpeg-sys-next/build*` derives the branch
-      # from the sys crate's own major.minor, so a dependency bump silently
-      # moves what the lane tests while its label stays put. Probe the resolved
-      # version and fail on drift instead of discovering it months later.
-      - name: Source-build lane matches its FFmpeg label
-        if: matrix.source_build_ffmpeg == true
-        shell: bash
-        run: |
-          # Keep cargo's own diagnostics: with `shell: bash` this step runs
-          # under `-e -o pipefail`, so a resolution failure would otherwise
-          # exit before the message below, with stderr discarded.
-          if ! resolved="$(cargo tree -i ffmpeg-sys-next --format '{p}' \
-                             --color never --depth 0 \
-                             | head -1 | sed 's/.* v\([0-9][0-9.]*\).*/\1/')"; then
-            echo "cargo tree failed to resolve ffmpeg-sys-next (see the error above)" >&2
-            exit 1
-          fi
-          if [ -z "$resolved" ]; then
-            echo "ffmpeg-sys-next is not in the resolved graph" >&2
-            exit 1
-          fi
-          expected_series="${{ matrix.ffmpeg }}"
-          case "$resolved" in
-            "$expected_series".*) echo "ffmpeg-sys-next $resolved selects release/$expected_series" ;;
-            *) echo "lane labels FFmpeg $expected_series but ffmpeg-sys-next $resolved would clone release/${resolved%.*} — fix the label or pin the crate" >&2; exit 1 ;;
-          esac
-
       - name: Cache cargo sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -718,32 +796,7 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-cargo-sources-v1-${{ hashFiles('**/Cargo.toml') }}
 
-      # ffmpeg@7 is keg-only and uses absolute Homebrew install names, so its
-      # shared libraries remain discoverable without DYLD_LIBRARY_PATH. The
-      # versioned formula tracks the latest 7.1 patch release.
-      - name: Install FFmpeg 7.1 with Homebrew
-        if: matrix.os == 'macos' && matrix.ffmpeg == '7.1'
-        shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          # GitHub's image may carry an unrelated untrusted aws/tap. Remove it
-          # before Homebrew runs diagnostics so the job stays annotation-free.
-          brew untap aws/tap >/dev/null 2>&1 || true
-          brew install ffmpeg@7
-          prefix="$(brew --prefix ffmpeg@7)"
-          version="$("$prefix/bin/ffmpeg" -version | sed -n 's/^ffmpeg version \([^ ]*\).*/\1/p')"
-          case "$version" in
-            7.1*) ;;
-            *) echo "Expected FFmpeg 7.1.x, found $version" >&2; exit 1 ;;
-          esac
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-          PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec
-
       - name: Configure vcpkg
-        if: matrix.os == 'windows'
         shell: pwsh
         run: |
           $root = $env:VCPKG_INSTALLATION_ROOT
@@ -757,14 +810,12 @@ jobs:
           "$root\installed\${{ matrix.vcpkg_triplet }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Cache vcpkg binary packages
-        if: matrix.os == 'windows'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: vcpkg-bincache
           key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ matrix.vcpkg_cache }}
 
       - name: Install FFmpeg ${{ matrix.ffmpeg }} with vcpkg
-        if: matrix.os == 'windows'
         shell: pwsh
         # `vcpkg_ffmpeg` carries the port's feature selection. The pinned 9.0
         # port configures `--disable-network` unless its `network` feature is
@@ -848,50 +899,19 @@ jobs:
       # first second. The bound must stay comfortably above the loopback
       # MSS (16 KiB): at 16384 a drained window cannot re-announce itself
       # and the wedge stages starve waiting for a refill that never comes.
-      - name: Cap TCP buffer autotuning (macOS)
-        if: matrix.os == 'macos'
-        run: |
-          sudo sysctl -w net.inet.tcp.autorcvbufmax=131072
-          sudo sysctl -w net.inet.tcp.autosndbufmax=131072
       - name: Run CPU-only library tests
         run: cargo test --lib --test avoption_warnings --test build_probe --test builder_option_validation --test frame_export_test --test frame_export_uniform_test --test frame_export_audio_test --test hls_fmp4 --test video_writer --test frame_push --test rawvideo_seek_gating --test per_output_video_filter --test per_output_audio_filter --test codec_tag --test metadata --test dispositions --test autoscale --test reinit_filter --test packet_sink --test packet_sink_negative --test packet_sink_teardown --test packet_sink_unwind --test cli_emit_hardening --test hdr_to_sdr_detection --test logger_reentrancy --test packet_sink_job_failure --test http_input --test crop_detection --test custom_io_hardening --test default_tree --features "${{ matrix.test_features }}" ${{ matrix.test_args }}
-
-      # Homebrew ffmpeg@7 is GPL and typically ships cropdetect. Gate the
-      # ignored 1080p smoke here only (not Windows, not macOS 8.1 source
-      # builds) so the main CPU-only suite stays free of `--ignored`.
-      - name: Crop parity bench (ignored 1080p smoke)
-        if: matrix.os == 'macos' && matrix.ffmpeg == '7.1'
-        run: cargo test --release --test crop_parity_bench --features "${{ matrix.test_features }}" -- --ignored --exact rust_on_off_letterbox_1080_smoke
-
-      # Homebrew ffmpeg links libzimg, so this is the one hosted lane where
-      # the zscale tone-map E2E is guaranteed runnable. Escalate its skip to
-      # a failure here so the historical-default HDR backend cannot lose its
-      # only fleet-wide runtime coverage silently (the main suite above
-      # already ran these tests; this re-run only enforces the no-skip gate).
-      - name: HDR zscale tone-map must run (macOS Homebrew)
-        if: matrix.os == 'macos' && matrix.ffmpeg == '7.1'
-        env:
-          EZ_FFMPEG_ZSCALE_MUST_RUN: 1
-        run: cargo test --test hdr_to_sdr_detection --features "${{ matrix.test_features }}" zscale
 
       - name: Check packet-sink examples
         run: cargo check --example packet_sink_avc --example packet_sink_aac_channel --example packet_sink_av_transport --example hdr_to_sdr --example http_input --features "${{ matrix.test_features }}"
 
-  # 32-bit ARM (armhf) lane. GitHub offers no 32-bit hosted runner, but the
-  # arm64 runners' Neoverse N2 (Cobalt 100) cores execute AArch32 at EL0, so
-  # an armhf container runs natively — real 32-bit words, not QEMU. This is
-  # the only lane where target_pointer_width = "32" code actually executes:
-  # the RTMP poller-token generation split (u16 halves) was once inert on
-  # 32-bit precisely because nothing ran it. Trixie's armhf FFmpeg is 7.1.x,
-  # matching the 7.1 matrix lane, and its GPL libavcodec carries libx264,
-  # which lets the RTMP loopback suite publish for real.
-  #
-  # Fleet caveat: AArch32 EL0 is a property of the current Cobalt 100 fleet,
-  # not a documented GitHub guarantee. If the fleet ever moves to cores
-  # without AArch32 (e.g. Neoverse V2+), the container fails to start or the
-  # in-container canary trips — either way this job goes red loudly rather
-  # than silently testing the wrong width, and the lane then needs a QEMU
-  # fallback decision.
+  # 32-bit ARM (armhf) lane. GitHub offers no 32-bit hosted runner, and the
+  # ubuntu-24.04-arm fleet mixes Cobalt 100 (Neoverse N2, native AArch32 EL0)
+  # with newer 64-bit-only ARMv9 hosts (`CPU op-mode(s): 64-bit`). Use native
+  # AArch32 EL0 when the host supports `PER_LINUX32`, and fall back to Ubuntu's
+  # `qemu-user-static` binfmt_misc handler on 64-bit-only nodes so fleet
+  # scheduling never flakes the lane. Either way the container executes genuine
+  # 32-bit armhf ELF binaries, verified fail-closed via `getconf LONG_BIT == 32`.
   armhf:
     name: Build & Test (armhf 32-bit, FFmpeg 7.1)
     runs-on: ubuntu-24.04-arm
@@ -899,19 +919,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # Host-side canary: a kernel built without 32-bit compat support — the
-      # likely shape of a fleet move to AArch32-less cores — refuses the
-      # PER_LINUX32 personality, so this turns an opaque container crash into
-      # a named diagnosis. lscpu's op-mode line ("32-bit, 64-bit") is the
-      # CPU-level signal. The authoritative ELF32 proof is the in-container
-      # canary at the top of armhf_lane.sh.
-      - name: Verify 32-bit compat on the host
+      - name: Ensure 32-bit ARM execution on the host
         run: |
           lscpu | grep -i 'op-mode' || true
-          if ! setarch linux32 true 2>/dev/null; then
-            echo "Host kernel refuses 32-bit personality (fleet change?)" >&2
-            exit 1
+          if setarch linux32 true 2>/dev/null; then
+            echo "Host kernel supports native AArch32 EL0."
+          else
+            echo "Host kernel lacks native AArch32 EL0; enabling Ubuntu qemu-user-static fallback."
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support
+            sudo systemctl restart systemd-binfmt || true
+            if [ ! -f /proc/sys/fs/binfmt_misc/qemu-arm ] || ! grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm; then
+              echo "qemu-arm binfmt_misc handler missing or lacks F (fix-binary) flag:" >&2
+              cat /proc/sys/fs/binfmt_misc/qemu-arm 2>&1 || true
+              exit 1
+            fi
+            cat /proc/sys/fs/binfmt_misc/qemu-arm
           fi
+          bit_width="$(docker run --rm --platform linux/arm/v7 arm32v7/debian:trixie getconf LONG_BIT)"
+          echo "arm32v7 container getconf LONG_BIT=$bit_width"
+          [ "$bit_width" = "32" ]
 
       # Same key as every other lane: registry sources are architecture-
       # independent, so the armhf container can reuse what the arm64 lanes
@@ -974,6 +1001,14 @@ jobs:
         env:
           DOCS_RS: "1"
         run: cargo doc --no-deps --features ffmpeg-sys-next/build,async,opengl,rtmp,flv,subtitle,wgpu,cli,http-input
+
+      # rustdoc skips private function bodies; run cargo check under the same
+      # docsrs cfg so missing `#[cfg(not(docsrs))]` gates inside private helpers
+      # fail CI immediately instead of slipping past `cargo doc`.
+      - name: cargo check (docsrs cfg)
+        env:
+          DOCS_RS: "1"
+        run: cargo check --features ffmpeg-sys-next/build,async,opengl,rtmp,flv,subtitle,wgpu,cli,http-input
 
   asan:
     name: ASAN (UAF, FFmpeg 9.1)

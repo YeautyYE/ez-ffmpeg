@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Body of the CI armhf lane. Runs INSIDE an arm32v7/debian:trixie container
-# on the arm64 runner (see the `armhf` job in ci.yml for the host-side
-# canary and the fleet caveat). Everything here executes as native AArch32
-# EL0 code under the runner's 64-bit kernel — real 32-bit, not emulation.
+# on the arm64 runner (see the `armhf` job in ci.yml): natively via AArch32
+# EL0 on Cobalt 100 hosts, or via Ubuntu's qemu-user-static binfmt_misc
+# handler when scheduled onto a 64-bit-only ARMv9 fleet node. Both paths
+# execute genuine 32-bit armhf ELF binaries.
 set -euo pipefail
 
 # Canary: prove this is really a 32-bit armhf userspace before spending any
-# build time. The container would fail to start at all on a CPU without
-# AArch32 EL0, but an accidental arm64 image pull would land here instead.
+# build time (catches an accidental arm64 image pull or broken binfmt setup).
 [ "$(getconf LONG_BIT)" = "32" ]
 [ "$(dpkg --print-architecture)" = "armhf" ]
 
