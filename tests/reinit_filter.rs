@@ -329,6 +329,7 @@ fn run_split_trim_concat_with(
                     .add_stream_map("vout")
                     .add_stream_map("aout")
                     .set_video_codec("mpeg4")
+                    .set_framerate(FPS as i32, 1)
                     .set_audio_codec("aac"),
             )
             .build()
@@ -651,6 +652,7 @@ fn per_media_reinit_filter_controls_video_and_audio_independently() {
                             .add_stream_map("vout")
                             .add_stream_map("aout")
                             .set_video_codec("mpeg4")
+                            .set_framerate(FPS as i32, 1)
                             .set_audio_codec("aac"),
                     )
                     .build()
