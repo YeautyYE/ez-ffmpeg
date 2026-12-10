@@ -1,7 +1,6 @@
 use super::*;
 
 /// A view of an option string that treats both `None` and `""` as "unset".
-#[cfg(not(docsrs))]
 fn non_empty_opt(opt: &Option<String>) -> Option<&str> {
     match opt {
         Some(s) if !s.is_empty() => Some(s.as_str()),
@@ -1706,6 +1705,21 @@ unsafe fn read_binary(path: *mut c_char) -> crate::error::Result<(*mut c_void, i
     Ok((data, fsize))
 }
 
+#[cfg(test)]
+mod non_empty_opt_tests {
+    use super::non_empty_opt;
+
+    #[test]
+    fn non_empty_opt_treats_none_and_empty_as_unset() {
+        assert_eq!(non_empty_opt(&None), None);
+        assert_eq!(non_empty_opt(&Some(String::new())), None);
+        assert_eq!(
+            non_empty_opt(&Some("flags=lanczos".to_string())),
+            Some("flags=lanczos")
+        );
+    }
+}
+
 // NEW-SC-03: unit tests for the graph-level sws/swr option resolver. These pin
 // the precedence and conflict contract (the P3-hard part) without needing an
 // encoder — the integration coverage lives in tests/sws_swr_tuning.rs.
@@ -1720,16 +1734,6 @@ mod auto_conv_opts_tests {
                 FilterGraphParseError::InvalidArgument
             ))
         )
-    }
-
-    #[test]
-    fn non_empty_opt_treats_none_and_empty_as_unset() {
-        assert_eq!(non_empty_opt(&None), None);
-        assert_eq!(non_empty_opt(&Some(String::new())), None);
-        assert_eq!(
-            non_empty_opt(&Some("flags=lanczos".to_string())),
-            Some("flags=lanczos")
-        );
     }
 
     #[test]
