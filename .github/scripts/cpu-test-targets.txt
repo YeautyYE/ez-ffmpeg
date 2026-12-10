@@ -1,0 +1,32 @@
+# Single source of truth for the CPU-only integration test targets shared by
+# the Linux `test`, macOS `platform-macos`, and Windows `platform` CI lanes.
+# Keep one target name per line; comments and blank lines are ignored.
+avoption_warnings
+build_probe
+builder_option_validation
+frame_export_test
+frame_export_uniform_test
+frame_export_audio_test
+hls_fmp4
+video_writer
+frame_push
+rawvideo_seek_gating
+per_output_video_filter
+per_output_audio_filter
+codec_tag
+metadata
+dispositions
+autoscale
+reinit_filter
+packet_sink
+packet_sink_negative
+packet_sink_teardown
+packet_sink_unwind
+cli_emit_hardening
+hdr_to_sdr_detection
+logger_reentrancy
+packet_sink_job_failure
+http_input
+crop_detection
+custom_io_hardening
+default_tree

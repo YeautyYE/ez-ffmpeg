@@ -6,15 +6,15 @@
 # major), and each lane pins a different one so a regression in any supported
 # line fails CI instead of reaching users.
 #
-# Every lane (all three, on every platform) provisions FFmpeg the same way:
-# an explicit from-source build of `release/<line>` (shared libs, default
-# components, no external deps) installed under $HOME/ffmpeg-<line> and linked
-# via pkg-config. The branches are spelled out on purpose. The earlier CI used
+# Every Linux matrix lane provisions FFmpeg the same way: an explicit
+# from-source build of `release/<line>` (shared libs, default components, no
+# external deps) installed under $HOME/ffmpeg-<line> and linked via pkg-config.
+# The branches are spelled out on purpose. The earlier CI used
 # `--features ffmpeg-sys-next/build` for the then-current line, which makes the
 # sys crate clone `release/<its own major.minor>` — so bumping the dependency
 # silently changed WHICH FFmpeg a lane tested: the same flag produced 7.1, then
 # 8.1 after one bump. That decouples a lane's label from what it actually
-# links, so every lane now names its branch outright.
+# links, so every Linux lane now names its branch outright.
 #
 # Ubuntu's apt FFmpeg (6.1 on 24.04) matches no lane, so it is never
 # installed; the apt packages below are just the FFmpeg build toolchain
@@ -26,13 +26,16 @@
 # GitHub can schedule the same runner architecture on different CPU generations;
 # restoring those compiled artifacts can otherwise terminate tests with SIGILL.
 #
-# Native platform coverage outside Linux runs the FFmpeg lanes on every
-# GitHub-hosted architecture: Apple Silicon macOS, Windows x64, and Windows
-# ARM64. macOS builds each line from source and uses Homebrew's versioned
-# FFmpeg formulae; Windows checks out pinned vcpkg revisions whose ports carry
-# the 9.0 and 7.1 lines. These jobs build every functional non-static
-# feature, compile the corresponding test trees, and run the CPU-only library
-# suite.
+# Native platform coverage outside Linux runs on every GitHub-hosted
+# architecture: Apple Silicon macOS (`platform-macos`), Windows x64, and
+# Windows ARM64 (`platform`). macOS runs both link modes sequentially on a
+# single `macos-15` runner (9.1 via `ffmpeg-sys-next/build-videotoolbox` static
+# source build first, then full target/worktree cleanup, then 7.1 via
+# Homebrew's keg-only `ffmpeg@7` shared libraries) so each CI run only needs
+# one hosted macOS runner acquisition while still enforcing both lines as hard
+# gates; Windows checks out pinned vcpkg revisions whose ports carry the 9.0
+# and 7.1 lines. Linux, macOS, and Windows share the same CPU-only integration
+# test target list in `.github/scripts/cpu-test-targets.txt`.
 #
 # GPU-dependent code: the `opengl` frame filter needs a real GPU/display and
 # its tests fail headless ("Failed to create Surfman connection"), so the
@@ -424,7 +427,7 @@ jobs:
           key: ${{ runner.os }}-cargo-sources-v1-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Test
-        run: cargo test --lib --test avoption_warnings --test build_probe --test builder_option_validation --test frame_export_test --test frame_export_uniform_test --test frame_export_audio_test --test hls_fmp4 --test video_writer --test frame_push --test rawvideo_seek_gating --test per_output_video_filter --test per_output_audio_filter --test codec_tag --test metadata --test dispositions --test autoscale --test reinit_filter --test packet_sink --test packet_sink_negative --test packet_sink_teardown --test packet_sink_unwind --test cli_emit_hardening --test hdr_to_sdr_detection --test logger_reentrancy --test packet_sink_job_failure --test http_input --test crop_detection --test custom_io_hardening --test default_tree --features async,rtmp,flv,subtitle,wgpu,cli,http-input
+        run: bash .github/scripts/run_cpu_tests.sh --features async,rtmp,flv,subtitle,wgpu,cli,http-input
 
       # The 9.0 lane is the only one built with static archives, so it is the
       # only place the crate's `static` feature can actually link. `--all-features`
@@ -581,41 +584,15 @@ jobs:
       - name: RTMP loopback tests
         run: cargo test --features rtmp --test rtmp_loopback
 
-  # macOS ARM64 lanes are serialized (max-parallel: 1) so the two FFmpeg lines
-  # do not compete for the same hosted macos-15 pool and hit GitHub's 15-minute
-  # unacquired-runner cancellation under capacity constraints.
+  # Single hosted macOS ARM64 runner executing both FFmpeg lines sequentially
+  # (`9.1` source+VideoToolbox first on a clean image, then target/worktree
+  # cleanup for the 14 GB disk ceiling, then `7.1` Homebrew dynamic linkage).
+  # Running both in one job cuts hosted macOS runner acquisitions per CI run
+  # from 2 to 1 while keeping both link modes hard-gated on every PR and push.
   platform-macos:
-    name: Platform (${{ matrix.platform }}, FFmpeg ${{ matrix.ffmpeg }})
-    runs-on: ${{ matrix.runner }}
+    name: Platform (macos-15-arm64, FFmpeg 9.1 + 7.1)
+    runs-on: macos-15
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - runner: macos-15
-            platform: macos-15-arm64
-            target: aarch64-apple-darwin
-            ffmpeg: "7.1"
-            build_features: async,opengl,wgpu,rtmp,flv,subtitle,cli,http-input
-            test_features: async,rtmp,flv,subtitle,wgpu,cli,http-input
-            default_ffmpeg_features: ""
-            test_args: >-
-              --
-              --skip core::scheduler::ffmpeg_scheduler::tests::test_hwaccel
-              --skip core::scheduler::ffmpeg_scheduler::tests::test_to_stdout
-          - runner: macos-15
-            platform: macos-15-arm64
-            target: aarch64-apple-darwin
-            ffmpeg: "9.1"
-            source_build_ffmpeg: true
-            build_features: ffmpeg-sys-next/build-videotoolbox,async,opengl,wgpu,rtmp,flv,subtitle,cli,http-input
-            test_features: ffmpeg-sys-next/build-videotoolbox,async,rtmp,flv,subtitle,wgpu,cli,http-input
-            default_ffmpeg_features: --features ffmpeg-sys-next/build-videotoolbox
-            test_args: >-
-              --
-              --skip core::scheduler::ffmpeg_scheduler::tests::test_hwaccel
-              --skip core::scheduler::ffmpeg_scheduler::tests::test_to_stdout
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
@@ -630,27 +607,7 @@ jobs:
         shell: bash
         run: |
           rustc -vV
-          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
-
-      - name: Source-build lane matches its FFmpeg label
-        if: matrix.source_build_ffmpeg == true
-        shell: bash
-        run: |
-          if ! resolved="$(cargo tree -i ffmpeg-sys-next --format '{p}' \
-                             --color never --depth 0 \
-                             | head -1 | sed 's/.* v\([0-9][0-9.]*\).*/\1/')"; then
-            echo "cargo tree failed to resolve ffmpeg-sys-next (see the error above)" >&2
-            exit 1
-          fi
-          if [ -z "$resolved" ]; then
-            echo "ffmpeg-sys-next is not in the resolved graph" >&2
-            exit 1
-          fi
-          expected_series="${{ matrix.ffmpeg }}"
-          case "$resolved" in
-            "$expected_series".*) echo "ffmpeg-sys-next $resolved selects release/$expected_series" ;;
-            *) echo "lane labels FFmpeg $expected_series but ffmpeg-sys-next $resolved would clone release/${resolved%.*} — fix the label or pin the crate" >&2; exit 1 ;;
-          esac
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "aarch64-apple-darwin"
 
       - name: Cache cargo sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -660,57 +617,74 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-cargo-sources-v1-${{ hashFiles('**/Cargo.toml') }}
 
-      # ffmpeg@7 is keg-only and uses absolute Homebrew install names, so its
-      # shared libraries remain discoverable without DYLD_LIBRARY_PATH. The
-      # versioned formula tracks the latest 7.1 patch release.
-      - name: Install FFmpeg 7.1 with Homebrew
-        if: matrix.ffmpeg == '7.1'
-        shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          brew untap aws/tap >/dev/null 2>&1 || true
-          brew install ffmpeg@7
-          prefix="$(brew --prefix ffmpeg@7)"
-          version="$("$prefix/bin/ffmpeg" -version | sed -n 's/^ffmpeg version \([^ ]*\).*/\1/p')"
-          case "$version" in
-            7.1*) ;;
-            *) echo "Expected FFmpeg 7.1.x, found $version" >&2; exit 1 ;;
-          esac
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-          PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec
-
-      - name: Build all non-static features
-        run: cargo build --features "${{ matrix.build_features }}" --verbose
-
-      - name: Build all non-static feature tests
-        run: cargo test --lib --tests --features "${{ matrix.build_features }}" --no-run
-
-      - name: Build default crate features
-        run: cargo build ${{ matrix.default_ffmpeg_features }} --verbose
-
+      # xnu regrows an unread TCP receive window past an explicitly pinned
+      # SO_RCVBUF, so cap both autotuning ceilings to 131072 and read them back
+      # to confirm the sysctl took effect before either macOS lane runs.
       - name: Cap TCP buffer autotuning (macOS)
+        id: init
+        shell: bash
         run: |
+          set -euo pipefail
           sudo sysctl -w net.inet.tcp.autorcvbufmax=131072
           sudo sysctl -w net.inet.tcp.autosndbufmax=131072
+          rcv="$(sysctl -n net.inet.tcp.autorcvbufmax)"
+          snd="$(sysctl -n net.inet.tcp.autosndbufmax)"
+          echo "TCP autotuning ceilings: autorcvbufmax=$rcv autosndbufmax=$snd"
+          [ "$rcv" = "131072" ]
+          [ "$snd" = "131072" ]
 
-      - name: Run CPU-only library tests
-        run: cargo test --lib --test avoption_warnings --test build_probe --test builder_option_validation --test frame_export_test --test frame_export_uniform_test --test frame_export_audio_test --test hls_fmp4 --test video_writer --test frame_push --test rawvideo_seek_gating --test per_output_video_filter --test per_output_audio_filter --test codec_tag --test metadata --test dispositions --test autoscale --test reinit_filter --test packet_sink --test packet_sink_negative --test packet_sink_teardown --test packet_sink_unwind --test cli_emit_hardening --test hdr_to_sdr_detection --test logger_reentrancy --test packet_sink_job_failure --test http_input --test crop_detection --test custom_io_hardening --test default_tree --features "${{ matrix.test_features }}" ${{ matrix.test_args }}
+      - name: FFmpeg 9.1 — source + VideoToolbox
+        id: lane_91
+        shell: bash
+        run: bash .github/scripts/macos_lane.sh 9.1
 
-      - name: Crop parity bench (ignored 1080p smoke)
-        if: matrix.ffmpeg == '7.1'
-        run: cargo test --release --test crop_parity_bench --features "${{ matrix.test_features }}" -- --ignored --exact rust_on_off_letterbox_1080_smoke
+      - name: Cleanup FFmpeg 9.1 target and worktree
+        id: cleanup_91
+        if: ${{ !cancelled() && steps.init.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Disk usage [before 9.1 cleanup] ==="
+          df -h "$RUNNER_TEMP"
+          if [ -d "$RUNNER_TEMP/ez-target-91" ]; then
+            du -sh "$RUNNER_TEMP/ez-target-91"
+            rm -rf "$RUNNER_TEMP/ez-target-91"
+          fi
+          if [ -e "$RUNNER_TEMP/ez-work-91" ]; then
+            git worktree remove --force "$RUNNER_TEMP/ez-work-91" || rm -rf "$RUNNER_TEMP/ez-work-91"
+            git worktree prune
+          fi
+          if [ -e "$RUNNER_TEMP/ez-target-91" ] || [ -e "$RUNNER_TEMP/ez-work-91" ]; then
+            echo "Failed to clean 9.1 artifacts before starting 7.1" >&2
+            exit 1
+          fi
+          echo "=== Disk usage [after 9.1 cleanup] ==="
+          df -h "$RUNNER_TEMP"
 
-      - name: HDR zscale tone-map must run (macOS Homebrew)
-        if: matrix.ffmpeg == '7.1'
-        env:
-          EZ_FFMPEG_ZSCALE_MUST_RUN: 1
-        run: cargo test --test hdr_to_sdr_detection --features "${{ matrix.test_features }}" zscale
+      - name: FFmpeg 7.1 — Homebrew
+        id: lane_71
+        if: ${{ !cancelled() && steps.init.outcome == 'success' && steps.cleanup_91.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/macos_lane.sh 7.1
 
-      - name: Check packet-sink examples
-        run: cargo check --example packet_sink_avc --example packet_sink_aac_channel --example packet_sink_av_transport --example hdr_to_sdr --example http_input --features "${{ matrix.test_features }}"
+      - name: Write macOS lane summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          {
+            echo "### macOS ARM64 Lanes"
+            echo ""
+            echo "| Step | Outcome |"
+            echo "|---|---|"
+            echo "| Shared init (sysctl 131072) | \`${{ steps.init.outcome }}\` |"
+            echo "| FFmpeg 9.1 (source + VideoToolbox) | \`${{ steps.lane_91.outcome }}\` |"
+            echo "| Cleanup 9.1 target & worktree | \`${{ steps.cleanup_91.outcome }}\` |"
+            echo "| FFmpeg 7.1 (Homebrew) | \`${{ steps.lane_71.outcome }}\` |"
+            echo ""
+            echo "\`\`\`"
+            df -h "$RUNNER_TEMP" || true
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   platform:
     name: Platform (${{ matrix.platform }}, FFmpeg ${{ matrix.ffmpeg }})
@@ -900,7 +874,8 @@ jobs:
       # MSS (16 KiB): at 16384 a drained window cannot re-announce itself
       # and the wedge stages starve waiting for a refill that never comes.
       - name: Run CPU-only library tests
-        run: cargo test --lib --test avoption_warnings --test build_probe --test builder_option_validation --test frame_export_test --test frame_export_uniform_test --test frame_export_audio_test --test hls_fmp4 --test video_writer --test frame_push --test rawvideo_seek_gating --test per_output_video_filter --test per_output_audio_filter --test codec_tag --test metadata --test dispositions --test autoscale --test reinit_filter --test packet_sink --test packet_sink_negative --test packet_sink_teardown --test packet_sink_unwind --test cli_emit_hardening --test hdr_to_sdr_detection --test logger_reentrancy --test packet_sink_job_failure --test http_input --test crop_detection --test custom_io_hardening --test default_tree --features "${{ matrix.test_features }}" ${{ matrix.test_args }}
+        shell: bash
+        run: bash .github/scripts/run_cpu_tests.sh --features "${{ matrix.test_features }}" ${{ matrix.test_args }}
 
       - name: Check packet-sink examples
         run: cargo check --example packet_sink_avc --example packet_sink_aac_channel --example packet_sink_av_transport --example hdr_to_sdr --example http_input --features "${{ matrix.test_features }}"
