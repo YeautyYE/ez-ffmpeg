@@ -28,15 +28,6 @@ This library:
 
 The transcoding pipeline is ported from FFmpeg's own `fftools/ffmpeg` sources — same stage semantics, same function names. Migrating a CLI command? See the [CLI-to-API mapping](https://docs.rs/ez-ffmpeg/latest/ez_ffmpeg/#cli-to-api-mapping).
 
-## FFI Safety & Verification
-
-Critical `unsafe` boundaries in `ez-ffmpeg` are checked in CI on every commit and PR rather than relying on manual review alone:
-
-- **Formal proofs & model checking ([`verification/`](https://github.com/YeautyYE/ez-ffmpeg/tree/main/verification)):** Single-source Rust kernels for frame stride/plane bounds (`Verus` unbounded arithmetic + `Kani` + `Miri`), custom AVIO/FFmpeg ownership teardown, callback quiescence, and blend arithmetic — verified with isolated mutation proofs.
-- **Native C/Rust boundary gates:** C/Rust ABI layout probes across FFmpeg 7.1–9.0, runtime FFI ownership contract tests, and joint Rust + FFmpeg C sanitizers (`ASan`/`UBSan`/`LSan`/`TSan`).
-
-*Scope note:* proofs cover the Rust boundary kernels and state machines under explicitly tracked C FFmpeg TCB assumptions (`verification/tcb.toml`); they do not formally verify FFmpeg's C internals.
-
 ## Version Requirements
 
 - **Rust:** 1.88.0 or higher.
@@ -126,6 +117,15 @@ More examples can be found [here][examples].
 - **http-input:** HTTP(S) input via rustls (`HttpInput`); rejects HLS/DASH playlists. `Input::from("https://…")` still uses FFmpeg's own protocols.
 - **static:** Enables static linking for FFmpeg libraries (via `ffmpeg-next/static`).
 - **opengl:** *(deprecated, superseded by `wgpu`)* GPU-accelerated OpenGL filters.
+
+## FFI Safety & Verification
+
+Critical `unsafe` boundaries in `ez-ffmpeg` are checked in CI on every commit and PR rather than relying on manual review alone:
+
+- **Formal proofs & model checking ([`verification/`](https://github.com/YeautyYE/ez-ffmpeg/tree/main/verification)):** Single-source Rust kernels for frame stride/plane bounds (`Verus` unbounded arithmetic + `Kani` + `Miri`), custom AVIO/FFmpeg ownership teardown, callback quiescence, and blend arithmetic — verified with isolated mutation proofs.
+- **Native C/Rust boundary gates:** C/Rust ABI layout probes across FFmpeg 7.1–9.0, runtime FFI ownership contract tests, and joint Rust + FFmpeg C sanitizers (`ASan`/`UBSan`/`LSan`/`TSan`).
+
+*Scope note:* proofs cover the Rust boundary kernels and state machines under explicitly tracked C FFmpeg TCB assumptions (`verification/tcb.toml`); they do not formally verify FFmpeg's C internals.
 
 ## License
 
