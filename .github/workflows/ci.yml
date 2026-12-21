@@ -883,10 +883,11 @@ jobs:
   # 32-bit ARM (armhf) lane. GitHub offers no 32-bit hosted runner, and the
   # ubuntu-24.04-arm fleet mixes Cobalt 100 (Neoverse N2, native AArch32 EL0)
   # with newer 64-bit-only ARMv9 hosts (`CPU op-mode(s): 64-bit`). Use native
-  # AArch32 EL0 when the host supports `PER_LINUX32`, and fall back to Ubuntu's
-  # `qemu-user-static` binfmt_misc handler on 64-bit-only nodes so fleet
-  # scheduling never flakes the lane. Either way the container executes genuine
-  # 32-bit armhf ELF binaries, verified fail-closed via `getconf LONG_BIT == 32`.
+  # AArch32 EL0 when the host supports `PER_LINUX32`; otherwise install
+  # `qemu-user-static` and explicitly register `/usr/bin/qemu-arm-static` in
+  # `binfmt_misc` (Ubuntu's arm64 package omits the `qemu-arm` definition).
+  # Either way the container executes genuine 32-bit armhf ELF binaries,
+  # verified fail-closed via `getconf LONG_BIT == 32`.
   armhf:
     name: Build & Test (armhf 32-bit, FFmpeg 7.1)
     runs-on: ubuntu-24.04-arm
@@ -900,10 +901,21 @@ jobs:
           if setarch linux32 true 2>/dev/null; then
             echo "Host kernel supports native AArch32 EL0."
           else
-            echo "Host kernel lacks native AArch32 EL0; enabling Ubuntu qemu-user-static fallback."
+            echo "Host kernel lacks native AArch32 EL0; registering qemu-arm-static via binfmt_misc."
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support
-            sudo systemctl restart systemd-binfmt || true
+            sudo apt-get install -y --no-install-recommends qemu-user-static
+            test -x /usr/bin/qemu-arm-static
+            if ! mountpoint -q /proc/sys/fs/binfmt_misc; then
+              sudo modprobe binfmt_misc || true
+              sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+            fi
+            if [ ! -f /proc/sys/fs/binfmt_misc/qemu-arm ] || ! grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm; then
+              if [ -f /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+                printf '%s\n' -1 | sudo tee /proc/sys/fs/binfmt_misc/qemu-arm >/dev/null
+              fi
+              printf '%s\n' ':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-arm-static:OCF' \
+                | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
+            fi
             if [ ! -f /proc/sys/fs/binfmt_misc/qemu-arm ] || ! grep -q '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm; then
               echo "qemu-arm binfmt_misc handler missing or lacks F (fix-binary) flag:" >&2
               cat /proc/sys/fs/binfmt_misc/qemu-arm 2>&1 || true
