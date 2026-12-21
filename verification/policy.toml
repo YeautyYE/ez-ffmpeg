@@ -1,0 +1,24 @@
+schema_version = 1
+
+# Mandatory safety gates — MUST remain false (enforced by FV008)
+disable_unwinding_assertions = false
+disable_memory_safety_checks = false
+disable_overflow_checks = false
+allow_admit = false
+
+# Default evidence requirements
+require_mutation_proof = true
+require_independent_approval_on_protected_changes = true
+allow_wip_commit_without_local_receipt = true
+
+# Allowed trust levels for release gate
+release_allowed_statuses = ["PROVED", "PROVED_UNDER_ASSUMPTIONS", "BOUNDED_COMPLETE"]
+
+# Native libraries probed via pkg-config and folded into toolchain_digest
+pkg_config_libs = ["libavformat", "libavcodec", "libavutil"]
+
+[toolchains]
+kani = "0.68.0"
+verus = "0.2026.12.13.c2ee748"
+miri_nightly = "nightly-2026-08-15"
+ffmpeg_ci_line = "9.0"

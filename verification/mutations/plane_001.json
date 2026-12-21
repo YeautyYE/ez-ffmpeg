@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "obligation_id": "PLANE-001",
+  "mutations": [
+    {
+      "id": "MUT-PLANE-TIGHT-ACCEPT",
+      "file": "src/core/plane_layout.rs",
+      "target": "        if abs_stride < bytewidth {\n            return Err(PlaneLayoutError::StrideTooSmall);\n        }",
+      "replacement": "        if abs_stride <= bytewidth {\n            return Err(PlaneLayoutError::StrideTooSmall);\n        }",
+      "harness": "ez_ffmpeg::core::plane_layout::kani_proofs::verify_plane_layout_bounds_and_tight_accept",
+      "expected_property": "PLANE-TIGHT-ACCEPT",
+      "description": "Rejects valid tight strides (|linesize| == bytewidth); must compile and be killed by [PROP:PLANE-TIGHT-ACCEPT]."
+    },
+    {
+      "id": "MUT-PLANE-VERUS-NEG-SIGN",
+      "engine": "verus",
+      "file": "src/core/plane_layout.rs",
+      "verus_entry": "src/core/plane_layout.rs",
+      "target": "    if linesize >= 0 {\n        Ok(mag as isize)\n    } else {\n        Ok(-(mag as isize))\n    }",
+      "replacement": "    if linesize >= 0 {\n        Ok(mag as isize)\n    } else {\n        Ok(mag as isize)\n    }",
+      "expected_property": "off as int == (row as int) * (linesize as int)",
+      "description": "Drops negation on negative-stride row offset; must compile and be killed by Verus postcondition failure (off as int == (row as int) * (linesize as int))."
+    }
+  ]
+}

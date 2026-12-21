@@ -1,0 +1,148 @@
+schema_version = 1
+
+# FFmpeg 9.0.2 dual-branch ownership and callback lifecycle contracts.
+# Every contract anchors to the upstream header contract and references its TCB entry.
+
+[[contract]]
+id = "FFI-AVFMT-OPEN-001"
+symbol = "avformat_open_input"
+resource = "AVFormatContext"
+argument = "ps"
+ownership_before = "caller_allocated_with_optional_custom_pb"
+success = "caller_owns_opened_context_and_custom_pb"
+failure = "callee_frees_context_and_nulls_slot_while_leaving_custom_pb_live"
+release = "avformat_close_input_then_caller_frees_custom_pb"
+upstream_ref = "libavformat/avformat.h:2264-2275"
+tcb_ref = "TCB-FFI-001"
+
+[[contract]]
+id = "FFI-AVFMT-CLOSE-002"
+symbol = "avformat_close_input"
+resource = "AVFormatContext"
+argument = "s"
+ownership_before = "caller_owns_context_or_null"
+success = "callee_closes_demuxer_frees_context_and_nulls_slot_idempotent_on_null"
+failure = "infallible_void"
+release = "avformat_close_input"
+upstream_ref = "libavformat/avformat.h:2567-2570"
+tcb_ref = "TCB-FFI-001"
+
+[[contract]]
+id = "FFI-AVIO-ALLOC-003"
+symbol = "avio_alloc_context"
+resource = "AVIOContext.buffer"
+argument = "buffer"
+ownership_before = "av_malloc_buffer_and_caller_owned_opaque_box"
+success = "libavformat_may_reallocate_and_replace_buffer_field"
+failure = "caller_must_free_initial_buffer_and_opaque_box"
+release = "av_freep_current_ctx_buffer_then_avio_context_free"
+upstream_ref = "libavformat/avio.h:379-413"
+tcb_ref = "TCB-FFI-002"
+
+[[contract]]
+id = "FFI-AVIO-FREE-004"
+symbol = "avio_context_free"
+resource = "AVIOContext"
+argument = "s"
+ownership_before = "caller_owns_context_with_buffer_and_opaque_already_reclaimed"
+success = "callee_frees_avio_context_and_nulls_slot"
+failure = "infallible_void"
+release = "avio_context_free"
+upstream_ref = "libavformat/avio.h:408-413"
+tcb_ref = "TCB-FFI-002"
+
+[[contract]]
+id = "FFI-AVFMT-FREE-005"
+symbol = "avformat_free_context"
+resource = "AVFormatContext"
+argument = "s"
+ownership_before = "output_context_with_pb_already_detached_or_closed"
+success = "callee_frees_streams_and_format_context"
+failure = "infallible_void"
+release = "detach_custom_pb_and_free_or_avio_closep_fmt_pb_then_avformat_free_context"
+upstream_ref = "libavformat/avformat.h:2025-2028"
+tcb_ref = "TCB-FFI-003"
+
+[[contract]]
+id = "FFI-AVCODEC-GETFMT-006"
+symbol = "avcodec_free_context"
+resource = "AVCodecContext.opaque"
+argument = "avctx"
+ownership_before = "non_owning_borrow_backed_by_dec_worker_dp_arc"
+success = "callee_joins_decoder_workers_and_nulls_slot_before_arc_drop"
+failure = "infallible_void"
+release = "dec_ctx_drops_before_dp_arc_and_thread_done"
+upstream_ref = "libavcodec/avcodec.h:764-773,2127-2130"
+tcb_ref = "TCB-FFI-004"
+
+[[contract]]
+id = "FFI-AVIO-INTERRUPT-007"
+symbol = "AVIOInterruptCB"
+resource = "InterruptState"
+argument = "opaque"
+ownership_before = "non_owning_ptr_backed_by_scheduler_and_context_arc"
+success = "callbacks_may_run_until_close_returns_and_cease_once_close_and_workers_drain"
+failure = "return_1_to_abort_with_averror_exit_including_on_null_opaque"
+release = "running_guard_and_start_fail_guard_wait_for_all_workers_closing_contexts_before_dropping_arc"
+upstream_ref = "libavformat/avio.h:49-62"
+tcb_ref = "TCB-FFI-005"
+
+[[contract]]
+id = "FFI-AVFRAME-PLANE-008"
+symbol = "AVFrame"
+resource = "AVFrame.data_and_linesize"
+argument = "data"
+ownership_before = "software_frame_single_allocation_per_plane"
+success = "positive_or_negative_linesize_bounded_by_plane_layout_without_assuming_initialized_padding"
+failure = "reject_zero_disallowed_negative_short_or_overflowing_stride"
+release = "owned_by_frame_wrapper"
+upstream_ref = "libavutil/frame.h:476-511,libavutil/imgutils.h:126-142"
+tcb_ref = "TCB-FFI-006"
+
+[[contract]]
+id = "FFI-AVBSF-MIRROR-009"
+symbol = "AVBSFContext"
+resource = "AVBSFContext"
+argument = "bsf"
+ownership_before = "caller_owns_parsed_bsf_and_scratch_packet"
+success = "abi_matches_libavcodec_bsf_h_and_send_takes_pkt_on_zero"
+failure = "caller_retains_pkt_on_error_and_drops_bsf_once"
+release = "av_bsf_free_and_av_packet_free"
+upstream_ref = "libavcodec/bsf.h"
+tcb_ref = "TCB-FFI-007"
+
+[[contract]]
+id = "FFI-AVBUF-CREATE-010"
+symbol = "av_buffer_create"
+resource = "AVBufferRef.opaque_and_data"
+argument = "free"
+ownership_before = "caller_allocated_data_or_box_opaque"
+success = "callee_owns_buffer_and_invokes_free_exactly_once_on_final_unref"
+failure = "caller_reclaims_data_and_opaque_synchronously"
+release = "subtitle_free_or_zero_copy_free_with_panic_containment"
+upstream_ref = "libavutil/buffer.h:116-148"
+tcb_ref = "TCB-FFI-009"
+
+[[contract]]
+id = "FFI-AVLOG-ATEXIT-011"
+symbol = "av_log_set_callback"
+resource = "global_log_and_hw_device_registry"
+argument = "callback"
+ownership_before = "process_global_static_state"
+success = "log_callback_formats_outside_lock_with_double_catch_unwind"
+failure = "contain_logger_unwind_and_dispose_panic_payload"
+release = "atexit_cleanup_after_schedulers_stop_without_logging"
+upstream_ref = "libavutil/log.h"
+tcb_ref = "TCB-FFI-010"
+
+[[contract]]
+id = "FFI-AVFMT-IO-OPEN-012"
+symbol = "AVFormatContext.io_open"
+resource = "AVFormatContext.opaque"
+argument = "s"
+ownership_before = "non_owning_http_failure_arc_ptr_backed_by_input_opaque"
+success = "nested_format_context_inherits_opaque_and_records_rejection"
+failure = "return_averror_eperm_with_catch_unwind"
+release = "avformat_close_input_before_input_opaque_drops_arc"
+upstream_ref = "libavformat/avformat.h:1916-1920"
+tcb_ref = "TCB-FFI-001"

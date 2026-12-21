@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "obligation_id": "SIMD-ARITH-001",
+  "mutations": [
+    {
+      "id": "MUT-SIMD-U8-SHIFT",
+      "file": "src/core/blend_math.rs",
+      "target": "    ((0x0101_0101 - alpha) * dst + alpha * src) >> 24",
+      "replacement": "    ((0x0101_0101 - alpha) * dst + alpha * src) >> 23",
+      "harness": "ez_ffmpeg::core::blend_math::kani_proofs::verify_blend_u8_arithmetic_and_identity",
+      "expected_property": "SIMD-U8-NO-OVERFLOW",
+      "description": "Uses wrong right-shift (23 instead of 24) in 8-bit blend; must compile and be killed by [PROP:SIMD-U8-NO-OVERFLOW]."
+    },
+    {
+      "id": "MUT-SIMD-U16-SHIFT",
+      "file": "src/core/blend_math.rs",
+      "target": "    ((0x0001_0001 - alpha) * dst + alpha * src) >> 16",
+      "replacement": "    ((0x0001_0001 - alpha) * dst + alpha * src) >> 15",
+      "harness": "ez_ffmpeg::core::blend_math::kani_proofs::verify_blend_u16_arithmetic_and_identity",
+      "expected_property": "SIMD-U16-NO-OVERFLOW",
+      "description": "Uses wrong right-shift (15 instead of 16) in 16-bit blend; must compile and be killed by [PROP:SIMD-U16-NO-OVERFLOW]."
+    }
+  ]
+}

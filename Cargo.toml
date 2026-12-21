@@ -22,6 +22,10 @@ keywords = [
 categories = ["multimedia"]
 license = "MIT OR Apache-2.0 OR MPL-2.0"
 repository = "https://github.com/YeautyYE/ez-ffmpeg"
+exclude = [
+    "verification/",
+    "tests/abi_layout_probe.rs",
+]
 
 [dependencies]
 log = "0.4"

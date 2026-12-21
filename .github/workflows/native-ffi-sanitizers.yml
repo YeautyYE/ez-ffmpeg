@@ -1,0 +1,200 @@
+# Joint Rust + FFmpeg C native sanitization and multi-version ABI matrix on Linux.
+#
+# Offline libFuzzer (not run as a fake green job in CI):
+#   Wire a cargo-fuzz target under fuzz/ exercising custom AVIO open/probe and
+#   PlaneLayout decoding paths, then run offline with:
+#   cargo +nightly fuzz run malformed_media_input -- -max_total_time=120 -rss_limit_mb=2048
+name: Native FFI Sanitizers & ABI Matrix
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/ffi_contracts.rs"
+      - "tests/abi_layout_probe.rs"
+      - "tests/custom_io_hardening.rs"
+      - "tests/lifecycle.rs"
+      - "verification/**"
+      - "build.rs"
+      - "Cargo.toml"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  ffi-joint-asan-ubsan-lsan:
+    name: Joint Rust + FFmpeg C (ASan + UBSan + LSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld nasm yasm pkg-config make git zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # nightly
+        with:
+          toolchain: nightly
+
+      - name: Build FFmpeg release/9.0 with ASan + UBSan instrumentation
+        run: |
+          set -euo pipefail
+          prefix="/opt/ffmpeg-asan-9.0"
+          git clone --depth=1 -b release/9.0 https://github.com/FFmpeg/FFmpeg ffmpeg-asan-src
+          cd ffmpeg-asan-src
+          ./configure \
+            --prefix="$prefix" \
+            --cc=clang \
+            --enable-shared --disable-static \
+            --disable-doc --disable-programs --disable-asm \
+            --extra-cflags="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            --extra-ldflags="-fsanitize=address,undefined"
+          make -j"$(nproc)"
+          sudo make install
+          actual_major=$(PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec | cut -d. -f1)
+          test "$actual_major" = "63"
+
+      - name: Run C/Rust ABI probe before FFI contract tests
+        env:
+          PKG_CONFIG_PATH: /opt/ffmpeg-asan-9.0/lib/pkgconfig
+          LD_LIBRARY_PATH: /opt/ffmpeg-asan-9.0/lib
+        run: |
+          unset DOCS_RS
+          cargo test --test abi_layout_probe -- --nocapture
+
+      - name: Run Rust + FFmpeg joint ASan + UBSan + LSan suite
+        env:
+          PKG_CONFIG_PATH: /opt/ffmpeg-asan-9.0/lib/pkgconfig
+          LD_LIBRARY_PATH: /opt/ffmpeg-asan-9.0/lib
+          RUSTFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1:strict_string_checks=1"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          unset DOCS_RS
+          cargo +nightly test --target x86_64-unknown-linux-gnu \
+            --features async,rtmp,flv,subtitle,http-input \
+            --test ffi_contracts --test custom_io_hardening --test lifecycle --test mux_teardown --test metadata
+
+  ffi-joint-tsan:
+    name: Joint Rust + FFmpeg C (TSan — separated from ASan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld nasm yasm pkg-config make git zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # nightly
+        with:
+          toolchain: nightly
+          components: rust-src
+
+      - name: Build FFmpeg release/9.0 with TSan instrumentation
+        run: |
+          set -euo pipefail
+          prefix="/opt/ffmpeg-tsan-9.0"
+          git clone --depth=1 -b release/9.0 https://github.com/FFmpeg/FFmpeg ffmpeg-tsan-src
+          cd ffmpeg-tsan-src
+          ./configure \
+            --prefix="$prefix" \
+            --cc=clang \
+            --enable-shared --disable-static \
+            --disable-doc --disable-programs --disable-asm \
+            --extra-cflags="-fsanitize=thread -fno-omit-frame-pointer -g" \
+            --extra-ldflags="-fsanitize=thread"
+          make -j"$(nproc)"
+          sudo make install
+          actual_major=$(PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec | cut -d. -f1)
+          test "$actual_major" = "63"
+
+      - name: Run Rust + FFmpeg joint TSan suite
+        env:
+          PKG_CONFIG_PATH: /opt/ffmpeg-tsan-9.0/lib/pkgconfig
+          LD_LIBRARY_PATH: /opt/ffmpeg-tsan-9.0/lib
+          RUSTFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          unset DOCS_RS
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --features async,rtmp,flv,subtitle,http-input \
+            --test ffi_contracts --test lifecycle
+
+  ffi-abi-matrix:
+    name: ABI Probe Matrix (FFmpeg ${{ matrix.ffmpeg }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ffmpeg: "7.1"
+            expected_major: "61"
+          - ffmpeg: "8.1"
+            expected_major: "62"
+          - ffmpeg: "9.0"
+            expected_major: "63"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang nasm yasm pkg-config make git zlib1g-dev
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+
+      - name: Cache FFmpeg ${{ matrix.ffmpeg }} install
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/ffmpeg-abi-${{ matrix.ffmpeg }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-abi-${{ matrix.ffmpeg }}-v1
+
+      - name: Build FFmpeg ${{ matrix.ffmpeg }} and run ABI probe
+        run: |
+          set -euo pipefail
+          prefix="$HOME/ffmpeg-abi-${{ matrix.ffmpeg }}"
+          if [ ! -f "$prefix/lib/pkgconfig/libavcodec.pc" ]; then
+            git clone --depth=1 -b "release/${{ matrix.ffmpeg }}" https://github.com/FFmpeg/FFmpeg "ffmpeg-abi-${{ matrix.ffmpeg }}-src"
+            cd "ffmpeg-abi-${{ matrix.ffmpeg }}-src"
+            ./configure --prefix="$prefix" --enable-shared --disable-static --disable-doc --disable-programs
+            make -j"$(nproc)"
+            make install
+          fi
+          actual_major=$(PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec | cut -d. -f1)
+          test "$actual_major" = "${{ matrix.expected_major }}"
+          cd "${{ github.workspace }}"
+          unset DOCS_RS
+          PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+          LD_LIBRARY_PATH="$prefix/lib" \
+          cargo test --test abi_layout_probe -- --nocapture
+          if [ "${{ matrix.ffmpeg }}" = "9.0" ]; then
+            PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+            LD_LIBRARY_PATH="$prefix/lib" \
+            cargo test --lib raw::bit_stream_filter::tests::
+          fi

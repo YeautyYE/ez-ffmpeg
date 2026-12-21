@@ -1,0 +1,270 @@
+name: Formal Verification Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  formal-verify:
+    name: Verus + Kani + Miri + Mutation Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout candidate revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Checkout protected base revision
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted-base
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Select verifier mode and pinned toolchains
+        id: pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib, tomllib
+          base_verify = pathlib.Path("trusted-base/verification/tools/verify.py")
+          base_policy = pathlib.Path("trusted-base/verification/policy.toml")
+          cand_policy = pathlib.Path("candidate/verification/policy.toml")
+          if base_verify.is_file() and base_policy.is_file():
+              print("verifier=trusted-base/verification/tools/verify.py")
+              print("base_tcb=trusted-base/verification/tcb.toml")
+              print("mode=protected-base")
+              policy_path = base_policy
+          else:
+              print("verifier=candidate/verification/tools/verify.py")
+              print("base_tcb=")
+              print("mode=bootstrap")
+              policy_path = cand_policy
+          tc = tomllib.loads(policy_path.read_text(encoding="utf-8")).get("toolchains") or {}
+          print(f"kani={tc['kani']}")
+          print(f"verus={tc['verus']}")
+          print(f"miri_nightly={tc['miri_nightly']}")
+          print(f"ffmpeg_line={tc['ffmpeg_ci_line']}")
+          PY
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld nasm yasm pkg-config make git curl unzip jq zlib1g-dev
+
+      - name: Cache FFmpeg ${{ steps.pins.outputs.ffmpeg_line }} install
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/ffmpeg-${{ steps.pins.outputs.ffmpeg_line }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg${{ steps.pins.outputs.ffmpeg_line }}-v3-shared
+
+      - name: Build FFmpeg ${{ steps.pins.outputs.ffmpeg_line }} from source (if not cached)
+        run: |
+          set -euo pipefail
+          line="${{ steps.pins.outputs.ffmpeg_line }}"
+          prefix="$HOME/ffmpeg-$line"
+          if [ ! -f "$prefix/lib/pkgconfig/libavcodec.pc" ]; then
+            git clone --depth=1 -b "release/$line" https://github.com/FFmpeg/FFmpeg "ffmpeg-$line-src"
+            cd "ffmpeg-$line-src"
+            ./configure --prefix="$prefix" --disable-programs --disable-doc --disable-static --enable-shared
+            make -j"$(nproc)"
+            make install
+          fi
+          case "$line" in
+            9.0) expected_major=63 ;;
+            8.1) expected_major=62 ;;
+            7.1) expected_major=61 ;;
+            *) echo "unhandled FFmpeg line $line" >&2; exit 1 ;;
+          esac
+          actual_major=$(PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" pkg-config --modversion libavcodec | cut -d. -f1)
+          test "$actual_major" = "$expected_major"
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+
+      - name: Install pinned Miri nightly toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${{ steps.pins.outputs.miri_nightly }}" --component miri,rust-src --profile minimal
+
+      - name: Cache Kani toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-${{ runner.arch }}-kani-${{ steps.pins.outputs.kani }}
+
+      - name: Install pinned Kani verifier
+        env:
+          KANI_VER: ${{ steps.pins.outputs.kani }}
+        run: |
+          set -euo pipefail
+          kani_dir="$HOME/.kani/kani-${KANI_VER}"
+          if ! command -v cargo-kani >/dev/null 2>&1 || ! cargo kani --version | grep -q "$KANI_VER"; then
+            cargo install --locked kani-verifier --version "$KANI_VER"
+            cargo kani setup
+          elif [ ! -x "$kani_dir/toolchain/bin/rustc" ]; then
+            if [ -f "$kani_dir/rust-toolchain-version" ]; then
+              kani_tc=$(tr -d '[:space:]' < "$kani_dir/rust-toolchain-version")
+              if [ -n "$kani_tc" ] && [[ "$kani_tc" =~ ^[0-9A-Za-z._-]+$ ]]; then
+                rustup toolchain install "$kani_tc" --profile minimal
+              fi
+            fi
+            if [ ! -x "$kani_dir/toolchain/bin/rustc" ]; then
+              cargo kani setup
+            fi
+          fi
+          cargo kani --version | grep -q "$KANI_VER"
+          test -x "$kani_dir/toolchain/bin/rustc"
+
+      - name: Cache Verus release
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/verus-install
+          key: ${{ runner.os }}-${{ runner.arch }}-verus-${{ steps.pins.outputs.verus }}
+
+      - name: Install pinned Verus verifier
+        env:
+          VERUS_VER: ${{ steps.pins.outputs.verus }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          install_dir="$HOME/verus-install"
+          need_download=1
+          if [ -x "$install_dir/verus" ] && [ -f "$install_dir/version.json" ]; then
+            cached_ver=$(jq -r '.verus.version // empty' "$install_dir/version.json" 2>/dev/null || true)
+            if [ "$cached_ver" = "$VERUS_VER" ]; then
+              need_download=0
+            fi
+          fi
+          if [ "$need_download" -eq 1 ]; then
+            rm -rf "$install_dir" /tmp/verus.zip /tmp/verus-unpack
+            mkdir -p "$install_dir"
+            direct_url="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VER}/verus-${VERUS_VER}-x86-linux.zip"
+            if ! curl -fsSL -o /tmp/verus.zip "$direct_url"; then
+              api_url="https://api.github.com/repos/verus-lang/verus/releases/tags/release/${VERUS_VER}"
+              asset_url=$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "$api_url" \
+                | jq -r --arg v "$VERUS_VER" '[.assets[] | select((.name | contains($v)) and (.name | endswith("x86-linux.zip")))] | .[0].browser_download_url // empty')
+              test -n "$asset_url"
+              curl -fsSL -o /tmp/verus.zip "$asset_url"
+            fi
+            unzip -q /tmp/verus.zip -d /tmp/verus-unpack
+            verus_bin=$(find /tmp/verus-unpack -type f -name verus | head -n 1)
+            test -n "$verus_bin"
+            cp -R "$(dirname "$verus_bin")/." "$install_dir/"
+            chmod +x "$install_dir/verus"
+            rm -rf /tmp/verus.zip /tmp/verus-unpack
+          fi
+          test -f "$install_dir/version.json"
+          verus_tc=$(jq -r '.verus.toolchain // empty' "$install_dir/version.json" | awk '{print $1}')
+          test -n "$verus_tc"
+          [[ "$verus_tc" =~ ^[0-9A-Za-z._-]+$ ]]
+          rustup toolchain install "$verus_tc" --profile minimal
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/verus" --version | grep -q "$VERUS_VER"
+
+      - name: Generate candidate lockfile before digest computation
+        working-directory: candidate
+        run: cargo generate-lockfile
+
+      - name: Run formal verification and mutation proofs
+        env:
+          VERIFIER: ${{ steps.pins.outputs.verifier }}
+          MIRI_NIGHTLY: ${{ steps.pins.outputs.miri_nightly }}
+          BASE_TCB: ${{ steps.pins.outputs.base_tcb }}
+          TCB_APPROVED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'tcb-approved') }}
+        run: |
+          set -euo pipefail
+          unset DOCS_RS
+          args=(
+            --root candidate
+            --mutation
+            --strict-toolchain
+            --miri-toolchain "$MIRI_NIGHTLY"
+            --receipt candidate/verification/receipt.json
+            --json
+          )
+          if [ -n "$BASE_TCB" ]; then
+            args+=(--base-tcb "$BASE_TCB")
+            if [ "$TCB_APPROVED" = "true" ]; then
+              args+=(--allow-tcb-delta)
+            else
+              args+=(--fail-on-tcb-delta)
+            fi
+          fi
+          PYTHONDONTWRITEBYTECODE=1 python3 "$VERIFIER" "${args[@]}" | tee /tmp/formal-verify-report.json
+
+      - name: Independently verify receipt freshness and internal consistency
+        env:
+          VERIFIER: ${{ steps.pins.outputs.verifier }}
+          MIRI_NIGHTLY: ${{ steps.pins.outputs.miri_nightly }}
+        run: |
+          set -euo pipefail
+          unset DOCS_RS
+          PYTHONDONTWRITEBYTECODE=1 python3 "$VERIFIER" \
+            --root candidate \
+            --verify-receipt candidate/verification/receipt.json \
+            --strict-toolchain \
+            --miri-toolchain "$MIRI_NIGHTLY" \
+            --json | tee /tmp/receipt-check.json
+
+      - name: Write verification summary
+        if: always()
+        env:
+          VERIFY_MODE: ${{ steps.pins.outputs.mode }}
+          VERIFIER: ${{ steps.pins.outputs.verifier }}
+          TCB_APPROVED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'tcb-approved') }}
+        run: |
+          {
+            echo "### Formal Verification Gate (${VERIFY_MODE})"
+            echo "- Verifier: \`${VERIFIER}\`"
+            if [ "$TCB_APPROVED" = "true" ]; then
+              echo "- TCB delta gate: waived via \`tcb-approved\` label"
+            else
+              echo "- TCB delta gate: strict"
+            fi
+            if [ -f /tmp/receipt-check.json ]; then
+              echo '```json'
+              cat /tmp/receipt-check.json
+              echo '```'
+            fi
+            if [ -f candidate/verification/receipt.json ]; then
+              echo '```json'
+              cat candidate/verification/receipt.json
+              echo '```'
+            elif [ -f /tmp/formal-verify-report.json ]; then
+              echo '```json'
+              cat /tmp/formal-verify-report.json
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -9,3 +9,4 @@ output.aac
 output.flv
 output.jpg
 Cargo.lock
+verification/receipt.json

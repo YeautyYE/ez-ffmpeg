@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "obligation_id": "CALLBACK-001",
+  "mutations": [
+    {
+      "id": "MUT-CB-DEC-EARLY-ARC",
+      "file": "src/core/context/callback_lifecycle.rs",
+      "target": "    ops.free_dec_ctx_joining_workers();\n    ops.drop_dp_arc();",
+      "replacement": "    ops.drop_dp_arc();\n    ops.free_dec_ctx_joining_workers();",
+      "harness": "ez_ffmpeg::core::context::callback_lifecycle::kani_proofs::verify_decoder_callback_quiescence_order",
+      "expected_property": "CB-DEC-QUIESCE",
+      "description": "Drops decoder opaque Arc before avcodec_free_context joins worker threads; must compile and be killed by [PROP:CB-DEC-QUIESCE]."
+    },
+    {
+      "id": "MUT-CB-SCHED-SKIP-WAIT",
+      "file": "src/core/context/callback_lifecycle.rs",
+      "target": "    ops.wait_for_all_workers_closing_contexts();\n    ops.drop_interrupt_state_arc();",
+      "replacement": "    if false {\n        ops.wait_for_all_workers_closing_contexts();\n    }\n    ops.drop_interrupt_state_arc();",
+      "harness": "ez_ffmpeg::core::context::callback_lifecycle::kani_proofs::verify_scheduler_interrupt_drain_and_grace",
+      "expected_property": "CB-SCHED-ARC-ALIVE",
+      "description": "Drops InterruptState Arc without waiting for workers closing contexts; must compile and be killed by [PROP:CB-SCHED-ARC-ALIVE]."
+    },
+    {
+      "id": "MUT-CB-AVIO-REENTER-POISON",
+      "file": "src/core/context/callback_lifecycle.rs",
+      "target": "    if *poisoned {\n        return Err(err_val);\n    }",
+      "replacement": "    if false {\n        return Err(err_val);\n    }",
+      "harness": "ez_ffmpeg::core::context::callback_lifecycle::kani_proofs::verify_avio_poison_latch_and_no_reentry",
+      "expected_property": "CB-AVIO-POISON-LATCH",
+      "description": "Allows re-entering user AVIO closure after poison latch trips; must compile and be killed by [PROP:CB-AVIO-POISON-LATCH]."
+    }
+  ]
+}

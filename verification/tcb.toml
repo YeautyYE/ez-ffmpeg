@@ -1,0 +1,156 @@
+schema_version = 1
+
+# Trusted Computing Base (TCB) ledger for ez-ffmpeg.
+# Only external assumptions outside Rust verification are registered here.
+# Rust-side ownership release order, refcount liveness, callback quiescence
+# guards, and plane geometry arithmetic remain verification obligations.
+
+[[assumption]]
+id = "TCB-BUILD-001"
+symbol = "build.rs"
+kind = "build_script"
+owner = "ez-ffmpeg-maintainers"
+properties = ["cfg_emission_only_from_docs_rs_and_dep_ffmpeg_metadata"]
+evidence = ["build_rs_audit", "abi_layout_probe"]
+notes = "build.rs forwards DOCS_RS -> cfg(docsrs), declares cfg(kani) and cfg(verus_keep_ghost), and forwards DEP_FFMPEG_* metadata emitted by ffmpeg-sys-next without side effects. Verification runs explicitly unset DOCS_RS."
+
+[[assumption]]
+id = "TCB-FFI-001"
+symbol = "libavformat::avformat_open_input"
+kind = "ffi_resource_contract"
+owner = "ffmpeg-upstream"
+properties = [
+    "failure_frees_context_and_nulls_slot",
+    "custom_io_pb_not_freed_by_open_or_close_input",
+    "avformat_close_input_null_is_noop",
+    "read_close_may_access_pb_during_close_input",
+    "nested_io_open_context_inherits_format_opaque",
+]
+evidence = ["native_abi_probe", "native_asan_ffi_contracts", "linux_joint_asan_lsan_ci"]
+notes = "FFmpeg 9.0.2 libavformat/avformat.h:1916-1920,2264-2275,2567-2570 and doc/examples/avio_read_callback.c. Model proofs depending on this contract are marked PROVED_UNDER_ASSUMPTIONS."
+
+[[assumption]]
+id = "TCB-FFI-002"
+symbol = "libavformat::avio_alloc_context"
+kind = "ffi_resource_contract"
+owner = "ffmpeg-upstream"
+properties = [
+    "buffer_must_come_from_av_malloc",
+    "success_may_replace_avio_buffer_field",
+    "failure_leaves_buffer_and_opaque_owned_by_caller",
+    "avio_context_free_nulls_slot",
+]
+evidence = ["native_abi_probe", "native_asan_ffi_contracts", "linux_joint_asan_lsan_ci"]
+notes = "FFmpeg 9.0.2 libavformat/avio.h:379-413. Teardown frees current AVIOContext.buffer via av_freep(&avio->buffer) before avio_context_free(&avio)."
+
+[[assumption]]
+id = "TCB-FFI-003"
+symbol = "libavformat::avformat_free_context"
+kind = "ffi_resource_contract"
+owner = "ffmpeg-upstream"
+properties = [
+    "output_custom_io_pb_detached_and_freed_by_caller",
+    "output_file_backed_pb_closed_by_avio_closep",
+    "avformat_free_context_frees_streams_and_context",
+]
+evidence = ["native_abi_probe", "native_asan_ffi_contracts", "linux_joint_asan_lsan_ci"]
+notes = "FFmpeg 9.0.2 libavformat/avformat.h:2025-2028 and fftools/ffmpeg_mux.c."
+
+[[assumption]]
+id = "TCB-FFI-004"
+symbol = "libavcodec::avcodec_free_context"
+kind = "ffi_callback_quiescence"
+owner = "ffmpeg-upstream"
+properties = [
+    "get_format_may_run_on_worker_threads_non_concurrently",
+    "avcodec_free_context_joins_workers_before_return",
+    "pix_fmts_terminated_by_av_pix_fmt_none",
+]
+evidence = ["native_abi_probe", "native_tsan_ffi_contracts", "linux_joint_tsan_ci"]
+notes = "FFmpeg 9.0.2 libavcodec/avcodec.h:764-773,2127-2130. Rust field drop order in DecWorkerResources is covered by CALLBACK-001."
+
+[[assumption]]
+id = "TCB-FFI-005"
+symbol = "libavformat::AVIOInterruptCB"
+kind = "ffi_callback_quiescence"
+owner = "ffmpeg-upstream"
+properties = [
+    "interrupt_cb_may_run_between_open_and_close_on_async_protocols",
+    "callbacks_cease_after_close_returns_and_protocol_threads_drain",
+]
+evidence = ["native_abi_probe", "native_tsan_ffi_contracts", "native_tsan_lifecycle", "linux_joint_tsan_ci"]
+notes = "FFmpeg 9.0.2 libavformat/avio.h:49-62. Empirical probe on async:file:test.mp4 confirmed background callbacks continue between avformat_open_input return and avformat_close_input return; Arc<InterruptState> must outlive the entire AVFormatContext lifecycle until close returns and workers drain (modeled in CALLBACK-001)."
+
+[[assumption]]
+id = "TCB-FFI-006"
+symbol = "libavutil::AVFrame"
+kind = "ffi_memory_layout"
+owner = "ffmpeg-upstream"
+properties = [
+    "software_frame_plane_lives_in_single_allocation",
+    "negative_linesize_data_ptr_points_to_top_row_end",
+    "optional_padding_bytes_not_assumed_initialized",
+    "pix_fmt_descriptor_matches_actual_plane_geometry",
+]
+evidence = ["native_abi_probe", "native_asan_ffi_contracts", "linux_joint_asan_lsan_ci"]
+notes = "FFmpeg 9.0.2 libavutil/frame.h:476-511 and libavutil/imgutils.h:126-142. pack_bytes reads tight rows only; OutputFramePool allocates zero-initialized buffers via av_buffer_allocz (libavutil/buffer.h:108,245-266)."
+
+[[assumption]]
+id = "TCB-FFI-007"
+symbol = "src/raw/bit_stream_filter.rs"
+kind = "handwritten_ffi_abi"
+owner = "ez-ffmpeg-maintainers"
+properties = [
+    "avbsfcontext_layout_matches_libavcodec_bsf_h",
+    "av_bsf_signatures_match_libavcodec_bsf_h",
+]
+evidence = ["native_abi_probe", "linux_abi_matrix_ci"]
+notes = "Handwritten mirror of libavcodec/bsf.h (FFmpeg 5.0+ public ABI). Verified against linked libavcodec headers by abi_layout_probe."
+
+[[assumption]]
+id = "TCB-FFI-008"
+symbol = "src/rtmp/poller.rs"
+kind = "platform_syscall_abi"
+owner = "ez-ffmpeg-maintainers"
+properties = [
+    "windows_wsapoll_extern_system_matches_winsock2",
+]
+evidence = ["windows_ci_build_and_test"]
+notes = "BSD/macOS kqueue now uses libc::kevent, libc::timespec, and libc syscalls with no handwritten extern \"C\" block. Windows extern \"system\" Winsock bindings remain verified by Windows CI."
+
+[[assumption]]
+id = "TCB-FFI-009"
+symbol = "libavutil::av_buffer_create"
+kind = "ffi_resource_contract"
+owner = "ffmpeg-upstream"
+properties = [
+    "free_callback_runs_exactly_once_on_final_unref",
+    "av_buffer_create_failure_leaves_data_and_opaque_owned_by_caller",
+]
+evidence = ["native_asan_ffi_contracts", "linux_joint_asan_lsan_ci"]
+notes = "FFmpeg 9.0.2 libavutil/buffer.h:116-148. Covers subtitle_free (null opaque, AVSubtitle in data) and zero_copy_free (Box<ZeroCopyHolder> in opaque with catch_unwind + dispose_panic_payload)."
+
+[[assumption]]
+id = "TCB-FFI-010"
+symbol = "libavutil::av_log_set_callback_and_atexit"
+kind = "ffi_global_runtime_contract"
+owner = "ffmpeg-upstream"
+properties = [
+    "av_log_format_line_nul_terminates_buffer",
+    "va_list_callback_signature_matches_target_abi",
+    "process_exit_occurs_only_after_schedulers_stop",
+]
+evidence = ["native_abi_probe", "native_asan_ffi_contracts", "linux_joint_asan_lsan_ci"]
+notes = "Global ffmpeg_log_callback uses double catch_unwind and releases FFMPEG_LOG_STATE before logging. atexit cleanup() drops global HW devices and calls avformat_network_deinit without logging; C++ GPU driver static-destructor ordering relative to atexit is outside Rust proof scope."
+
+[[assumption]]
+id = "TCB-FFI-011"
+symbol = "libavutil::AVHWDeviceContext"
+kind = "ffi_thread_safety_contract"
+owner = "ffmpeg-upstream"
+properties = [
+    "av_buffer_ref_and_unref_are_atomic",
+    "backend_hw_device_context_permits_shared_ref_usage",
+]
+evidence = ["native_tsan_lifecycle", "linux_joint_tsan_ci"]
+notes = "Covers OwnedDeviceRef Send+Sync wrapper in src/core/hwaccel.rs. Hardware backend thread safety depends on FFmpeg and vendor drivers."

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "obligation_id": "FFI-LIFE-001",
+  "mutations": [
+    {
+      "id": "MUT-FFI-OPEN-FAIL-AVIO",
+      "file": "src/core/context/ffi_lifecycle.rs",
+      "target": "    ops.avformat_close_input(fmt);\n    teardown_avio(ops, standalone_avio, already_panicking)",
+      "replacement": "    if ops.fmt_is_null(*fmt) {\n        return false;\n    }\n    ops.avformat_close_input(fmt);\n    teardown_avio(ops, standalone_avio, already_panicking)",
+      "harness": "ez_ffmpeg::core::context::ffi_lifecycle::kani_proofs::verify_custom_input_open_failure_and_buffer_realloc",
+      "expected_property": "FFI-OPEN-FAIL-AVIO",
+      "description": "Early-returns on nulled fmt after failed avformat_open_input, leaking standalone AVIOContext, buffer, and opaque box."
+    },
+    {
+      "id": "MUT-FFI-CLOSE-ORDER",
+      "file": "src/core/context/ffi_lifecycle.rs",
+      "target": "    ops.avformat_close_input(&mut fmt);\n    if let Some(avio) = avio {\n        teardown_avio(ops, avio, already_panicking)\n    } else {\n        false\n    }",
+      "replacement": "    let repanic = if let Some(avio) = avio {\n        teardown_avio(ops, avio, already_panicking)\n    } else {\n        false\n    };\n    ops.avformat_close_input(&mut fmt);\n    repanic",
+      "harness": "ez_ffmpeg::core::context::ffi_lifecycle::kani_proofs::verify_custom_input_open_failure_and_buffer_realloc",
+      "expected_property": "FFI-CLOSE-ORDER",
+      "description": "Frees custom AVIOContext before avformat_close_input finishes; demuxer read_close observes freed pb."
+    }
+  ]
+}

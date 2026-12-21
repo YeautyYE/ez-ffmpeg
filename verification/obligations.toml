@@ -1,0 +1,130 @@
+schema_version = 1
+
+# Core verification obligations for ez-ffmpeg.
+# Protected asset: delegated implement runners reject edits; CI requires independent approval.
+
+[[obligation]]
+id = "PLANE-001"
+symbol = "ez_ffmpeg::core::plane_layout"
+criticality = "critical"
+properties = [
+    "PLANE-01",
+    "PLANE-02",
+    "PLANE-03",
+    "PLANE-05",
+    "PLANE-06",
+    "PLANE-TIGHT-ACCEPT",
+    "PLANE-SINGLE-ROW-MIN",
+    "PLANE-FULL-STRIDE-LIMIT",
+    "PLANE-CROP-SPAN",
+    "PLANE-CEIL-RSHIFT",
+    "PLANE-COMP-CAPACITY",
+]
+engines = ["verus", "kani", "miri"]
+verus_entry = "src/core/plane_layout.rs"
+expected_verus_symbols = [
+    "plane_layout::stride_magnitude",
+    "plane_layout::checked_row_offset_i",
+    "plane_layout::PlaneLayout::row_offset",
+    "plane_layout::verus_proofs::lemma_row_offset_monotone_i32",
+    "plane_layout::verus_proofs::lemma_row_in_envelope_unbounded",
+    "plane_layout::verus_proofs::lemma_i32_mul_fits_i64",
+]
+expected_harnesses = [
+    "ez_ffmpeg::core::plane_layout::kani_proofs::verify_plane_layout_bounds_and_tight_accept",
+    "ez_ffmpeg::core::plane_layout::kani_proofs::verify_plane_layout_row_spans",
+    "ez_ffmpeg::core::plane_layout::kani_proofs::verify_cropped_plane_negative_stride_bounds",
+    "ez_ffmpeg::core::plane_layout::kani_proofs::verify_interleaved_component_view_bounds",
+]
+miri_filter = "core::plane_layout::tests::"
+expected_miri_tests = [
+    "core::plane_layout::tests::cropped_negative_stride_rejects_32bit_counterexample_and_allows_valid_crop",
+    "core::plane_layout::tests::nv12_interleaved_component_view_and_ceil_rshift",
+    "core::plane_layout::tests::positive_and_negative_stride_read_expected_rows",
+    "core::plane_layout::tests::single_row_i32_min_allowed_but_full_stride_rejected",
+]
+required_status = "PROVED"
+allow_new_tcb = false
+mutation_spec = "verification/mutations/plane_001.json"
+
+[[obligation]]
+id = "FFI-LIFE-001"
+symbol = "ez_ffmpeg::core::context::ffi_lifecycle"
+criticality = "critical"
+properties = [
+    "FFI-NO-DOUBLE-FREE",
+    "FFI-CLOSE-ORDER",
+    "FFI-AVIO-CURR-BUF",
+    "FFI-OPEN-FAIL-AVIO",
+    "FFI-AVIO-ALLOC-FAIL",
+    "FFI-OUTPUT-TEARDOWN",
+    "FFI-PANIC-PROPAGATION",
+]
+engines = ["kani", "miri"]
+assumptions = ["TCB-FFI-001", "TCB-FFI-002", "TCB-FFI-003"]
+expected_harnesses = [
+    "ez_ffmpeg::core::context::ffi_lifecycle::kani_proofs::verify_custom_input_open_failure_and_buffer_realloc",
+    "ez_ffmpeg::core::context::ffi_lifecycle::kani_proofs::verify_avio_alloc_failure_rollback",
+    "ez_ffmpeg::core::context::ffi_lifecycle::kani_proofs::verify_output_teardown_and_callback_panic_ordering",
+]
+miri_filter = "core::context::ffi_lifecycle::tests::"
+expected_miri_tests = [
+    "core::context::ffi_lifecycle::tests::miri_heap_custom_input_open_failure_and_buffer_realloc",
+    "core::context::ffi_lifecycle::tests::miri_heap_output_teardown_and_unwind_suppression",
+    "core::context::ffi_lifecycle::tests::miri_resource_model_handles_realloc_and_file_backed_output",
+]
+required_status = "PROVED_UNDER_ASSUMPTIONS"
+allow_new_tcb = false
+mutation_spec = "verification/mutations/ffi_life_001.json"
+
+[[obligation]]
+id = "CALLBACK-001"
+symbol = "ez_ffmpeg::core::context::callback_lifecycle"
+criticality = "critical"
+properties = [
+    "CB-DEC-QUIESCE",
+    "CB-DEC-SLOT-ORDER",
+    "CB-SCHED-ARC-ALIVE",
+    "CB-SCHED-WAIT-BEFORE-DROP",
+    "CB-INT-GRACE-SAFE",
+    "CB-AVIO-POISON-LATCH",
+]
+engines = ["kani", "miri"]
+assumptions = ["TCB-FFI-004", "TCB-FFI-005"]
+expected_harnesses = [
+    "ez_ffmpeg::core::context::callback_lifecycle::kani_proofs::verify_decoder_callback_quiescence_order",
+    "ez_ffmpeg::core::context::callback_lifecycle::kani_proofs::verify_scheduler_interrupt_drain_and_grace",
+    "ez_ffmpeg::core::context::callback_lifecycle::kani_proofs::verify_avio_poison_latch_and_no_reentry",
+]
+miri_filter = "core::context::callback_lifecycle::tests::"
+expected_miri_tests = [
+    "core::context::callback_lifecycle::tests::miri_avio_poison_latch_blocks_reentry_without_poisoning_bad_len",
+    "core::context::callback_lifecycle::tests::miri_decoder_teardown_keeps_arc_live_during_callback",
+    "core::context::callback_lifecycle::tests::miri_scheduler_allows_async_callbacks_between_open_and_close",
+]
+required_status = "PROVED_UNDER_ASSUMPTIONS"
+allow_new_tcb = false
+mutation_spec = "verification/mutations/callback_001.json"
+
+[[obligation]]
+id = "SIMD-ARITH-001"
+symbol = "ez_ffmpeg::core::blend_math"
+criticality = "high"
+properties = [
+    "SIMD-U8-NO-OVERFLOW",
+    "SIMD-U16-NO-OVERFLOW",
+    "SIMD-ZERO-ID",
+]
+engines = ["kani", "miri"]
+expected_harnesses = [
+    "ez_ffmpeg::core::blend_math::kani_proofs::verify_blend_u8_arithmetic_and_identity",
+    "ez_ffmpeg::core::blend_math::kani_proofs::verify_blend_u16_arithmetic_and_identity",
+]
+miri_filter = "core::blend_math::tests::"
+expected_miri_tests = [
+    "core::blend_math::tests::miri_blend_extremes_match_u64_without_overflow",
+    "core::blend_math::tests::miri_zero_alpha_preserves_sample_identity",
+]
+required_status = "BOUNDED_COMPLETE"
+allow_new_tcb = false
+mutation_spec = "verification/mutations/simd_arith_001.json"
