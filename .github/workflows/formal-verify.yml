@@ -127,7 +127,11 @@ jobs:
         run: |
           set -euo pipefail
           kani_dir="$HOME/.kani/kani-${KANI_VER}"
-          if ! command -v cargo-kani >/dev/null 2>&1 || ! cargo kani --version | grep -q "$KANI_VER"; then
+          kani_ver_out=""
+          if command -v cargo-kani >/dev/null 2>&1; then
+            kani_ver_out="$(cargo kani --version 2>/dev/null || true)"
+          fi
+          if ! grep -qF -- "$KANI_VER" <<< "$kani_ver_out"; then
             cargo install --locked kani-verifier --version "$KANI_VER"
             cargo kani setup
           elif [ ! -x "$kani_dir/toolchain/bin/rustc" ]; then
@@ -141,7 +145,8 @@ jobs:
               cargo kani setup
             fi
           fi
-          cargo kani --version | grep -q "$KANI_VER"
+          kani_ver_out="$(cargo kani --version)"
+          grep -qF -- "$KANI_VER" <<< "$kani_ver_out"
           test -x "$kani_dir/toolchain/bin/rustc"
 
       - name: Cache Verus release
@@ -179,7 +184,7 @@ jobs:
               curl -fsSL -o /tmp/verus.zip "$asset_url"
             fi
             unzip -q /tmp/verus.zip -d /tmp/verus-unpack
-            verus_bin=$(find /tmp/verus-unpack -type f -name verus | head -n 1)
+            verus_bin=$(find /tmp/verus-unpack -type f -name verus -print -quit)
             test -n "$verus_bin"
             cp -R "$(dirname "$verus_bin")/." "$install_dir/"
             chmod +x "$install_dir/verus"
@@ -191,7 +196,8 @@ jobs:
           [[ "$verus_tc" =~ ^[0-9A-Za-z._-]+$ ]]
           rustup toolchain install "$verus_tc" --profile minimal
           echo "$install_dir" >> "$GITHUB_PATH"
-          "$install_dir/verus" --version | grep -q "$VERUS_VER"
+          verus_ver_out="$("$install_dir/verus" --version)"
+          grep -qF -- "$VERUS_VER" <<< "$verus_ver_out"
 
       - name: Generate candidate lockfile before digest computation
         working-directory: candidate
@@ -211,6 +217,8 @@ jobs:
             --mutation
             --strict-toolchain
             --miri-toolchain "$MIRI_NIGHTLY"
+            --timeout 600
+            --harness-timeout 180
             --receipt candidate/verification/receipt.json
             --json
           )
