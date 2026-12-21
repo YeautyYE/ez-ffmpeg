@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-%3E=1.88.0-orange)](https://www.rust-lang.org/)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-7.1--9.x-blue)](https://ffmpeg.org)
 [![CI](https://github.com/YeautyYE/ez-ffmpeg/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/YeautyYE/ez-ffmpeg/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![Formal Verification](https://github.com/YeautyYE/ez-ffmpeg/actions/workflows/formal-verify.yml/badge.svg?branch=main&event=push)](https://github.com/YeautyYE/ez-ffmpeg/actions/workflows/formal-verify.yml?query=branch%3Amain+event%3Apush)
 
 </div>
 
@@ -19,13 +20,22 @@
 **`ez-ffmpeg`** provides a **safe and ergonomic Rust interface for FFmpeg integration**, offering a familiar API that closely follows FFmpeg’s original logic and parameter structures.
 
 This library:
-- Exposes a safe public API; the internal FFmpeg FFI layer uses audited `unsafe` code
+- Exposes a safe public API backed by formally verified FFI kernels (**Verus**, **Kani**, **Miri** + mutation proofs) and native C/Rust ABI & sanitizer gates
 - Keeps execution logic and parameter conventions as close to FFmpeg as possible
 - Supports custom Rust filters and flexible input/output handling
 - Offers optional GPU-accelerated custom filters (wgpu) and a high-performance embedded RTMP server
 - Ships one-shot recipes (thumbnails, GIF, HLS), typed detection APIs (black/silence/scene/loudness/crop), an [HDR-to-SDR tone-mapping cookbook](https://docs.rs/ez-ffmpeg/latest/ez_ffmpeg/recipes/) (runnable `examples/hdr_to_sdr`), and experimental frame/sample/packet export and WHIP/SRT outputs (experimental APIs may change between minor releases) — see the [crate documentation](https://docs.rs/ez-ffmpeg) for details
 
 The transcoding pipeline is ported from FFmpeg's own `fftools/ffmpeg` sources — same stage semantics, same function names. Migrating a CLI command? See the [CLI-to-API mapping](https://docs.rs/ez-ffmpeg/latest/ez_ffmpeg/#cli-to-api-mapping).
+
+## FFI Safety & Verification
+
+Critical `unsafe` boundaries in `ez-ffmpeg` are checked in CI on every commit and PR rather than relying on manual review alone:
+
+- **Formal proofs & model checking ([`verification/`](https://github.com/YeautyYE/ez-ffmpeg/tree/main/verification)):** Single-source Rust kernels for frame stride/plane bounds (`Verus` unbounded arithmetic + `Kani` + `Miri`), custom AVIO/FFmpeg ownership teardown, callback quiescence, and blend arithmetic — verified with isolated mutation proofs.
+- **Native C/Rust boundary gates:** C/Rust ABI layout probes across FFmpeg 7.1–9.0, runtime FFI ownership contract tests, and joint Rust + FFmpeg C sanitizers (`ASan`/`UBSan`/`LSan`/`TSan`).
+
+*Scope note:* proofs cover the Rust boundary kernels and state machines under explicitly tracked C FFmpeg TCB assumptions (`verification/tcb.toml`); they do not formally verify FFmpeg's C internals.
 
 ## Version Requirements
 
