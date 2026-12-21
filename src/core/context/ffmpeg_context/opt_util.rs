@@ -791,44 +791,33 @@ fn map_manual(
 
 #[cfg(not(docsrs))]
 fn set_channel_layout(
-    ch_layout: &mut AVChannelLayout,
+    ch_layout: &mut crate::core::context::output_filter::OwnedChannelLayout,
     ch_layouts: &Option<Vec<AVChannelLayout>>,
-    layout_requested: &AVChannelLayout,
+    requested_order: ffmpeg_sys_next::AVChannelOrder,
+    requested_nb_channels: i32,
 ) -> Result<()> {
-    unsafe {
-        // Scenario 1: If the requested layout has a specified order (not UNSPEC), copy it directly
-        if layout_requested.order != AV_CHANNEL_ORDER_UNSPEC {
-            let ret = av_channel_layout_copy(ch_layout, layout_requested);
-            if ret < 0 {
-                return Err(OpenOutputError::from(ret).into());
-            }
-            return Ok(());
-        }
-
-        // Scenario 2: Requested layout is UNSPEC and no encoder-supported layouts available
-        // Use default layout based on channel count
-        if ch_layouts.is_none() {
-            av_channel_layout_default(ch_layout, layout_requested.nb_channels);
-            return Ok(());
-        }
-
-        // Scenario 3: Try to match channel count from encoder's supported layouts
-        if let Some(layouts) = ch_layouts {
-            for layout in layouts {
-                if layout.nb_channels == layout_requested.nb_channels {
-                    let ret = av_channel_layout_copy(ch_layout, layout);
-                    if ret < 0 {
-                        return Err(OpenOutputError::from(ret).into());
-                    }
-                    return Ok(());
-                }
-            }
-        }
-
-        // Scenario 4: No matching channel count found, use default layout
-        av_channel_layout_default(ch_layout, layout_requested.nb_channels);
-        Ok(())
+    if requested_order != AV_CHANNEL_ORDER_UNSPEC {
+        return Ok(());
     }
+
+    if ch_layouts.is_none() {
+        ch_layout.set_default(requested_nb_channels);
+        return Ok(());
+    }
+
+    if let Some(layouts) = ch_layouts {
+        for layout in layouts {
+            if layout.nb_channels == requested_nb_channels {
+                ch_layout
+                    .copy_from(layout)
+                    .map_err(OpenOutputError::from)?;
+                return Ok(());
+            }
+        }
+    }
+
+    ch_layout.set_default(requested_nb_channels);
+    Ok(())
 }
 
 #[cfg(docsrs)]
@@ -1087,7 +1076,7 @@ fn configure_output_filter_opts(
             output_filter.opts.sample_rates = Some(rate_list);
 
             if let Some(channels) = &mux.audio_channels {
-                output_filter.opts.ch_layout.nb_channels = *channels;
+                output_filter.opts.ch_layout.as_mut().nb_channels = *channels;
             }
             // channel_layouts
             let mut layouts: *const AVChannelLayout = null();
@@ -1121,12 +1110,14 @@ fn configure_output_filter_opts(
 
             // Call set_channel_layout to resolve UNSPEC layouts to proper defaults
             // Corresponds to FFmpeg ffmpeg_filter.c:879-882
-            if output_filter.opts.ch_layout.nb_channels > 0 {
-                let layout_requested = output_filter.opts.ch_layout;
+            let requested_order = output_filter.opts.ch_layout.as_ref().order;
+            let requested_nb_channels = output_filter.opts.ch_layout.as_ref().nb_channels;
+            if requested_nb_channels > 0 {
                 set_channel_layout(
                     &mut output_filter.opts.ch_layout,
                     &output_filter.opts.ch_layouts,
-                    &layout_requested,
+                    requested_order,
+                    requested_nb_channels,
                 )?;
             }
         }

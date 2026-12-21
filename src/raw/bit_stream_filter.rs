@@ -247,4 +247,40 @@ mod tests {
         };
         assert!(err < 0);
     }
+
+    #[cfg(ffmpeg_9_0)]
+    #[test]
+    fn handwritten_avbsfcontext_matches_sys_bindings() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<AVBSFContext>(), size_of::<ffmpeg_sys_next::AVBSFContext>());
+        assert_eq!(align_of::<AVBSFContext>(), align_of::<ffmpeg_sys_next::AVBSFContext>());
+        assert_eq!(
+            offset_of!(AVBSFContext, av_class),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, av_class)
+        );
+        assert_eq!(
+            offset_of!(AVBSFContext, filter),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, filter)
+        );
+        assert_eq!(
+            offset_of!(AVBSFContext, priv_data),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, priv_data)
+        );
+        assert_eq!(
+            offset_of!(AVBSFContext, par_in),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, par_in)
+        );
+        assert_eq!(
+            offset_of!(AVBSFContext, par_out),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, par_out)
+        );
+        assert_eq!(
+            offset_of!(AVBSFContext, time_base_in),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, time_base_in)
+        );
+        assert_eq!(
+            offset_of!(AVBSFContext, time_base_out),
+            offset_of!(ffmpeg_sys_next::AVBSFContext, time_base_out)
+        );
+    }
 }

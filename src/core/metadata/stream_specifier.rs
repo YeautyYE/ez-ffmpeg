@@ -411,24 +411,29 @@ impl StreamSpecifier {
             }
 
             StreamListType::All => {
-                let start = if self.idx.is_some() {
-                    0
-                } else {
-                    st_ref.index as usize
+                if st_ref.index < 0 {
+                    return false;
+                }
+                let idx = st_ref.index as usize;
+                let Some(end) = idx.checked_add(1) else {
+                    return false;
                 };
-                (start, (st_ref.index + 1) as usize, None, None)
+                let start = if self.idx.is_some() { 0 } else { idx };
+                (start, end, None, None)
             }
 
             StreamListType::Program => {
-                if fmt_ctx_ref.nb_programs == 0 || fmt_ctx_ref.programs.is_null() {
+                let Some(programs) = crate::core::ffi_slice::slice_from_raw_parts(
+                    fmt_ctx_ref.programs,
+                    fmt_ctx_ref.nb_programs as usize,
+                ) else {
+                    log::warn!("No program table present, stream specifier can never match");
+                    return false;
+                };
+                if programs.is_empty() {
                     log::warn!("No program table present, stream specifier can never match");
                     return false;
                 }
-                // Find the program with matching ID
-                let programs = std::slice::from_raw_parts(
-                    fmt_ctx_ref.programs,
-                    fmt_ctx_ref.nb_programs as usize,
-                );
                 let program = programs
                     .iter()
                     .find(|&&p| !p.is_null() && (*p).id == self.list_id as i32);
@@ -449,15 +454,17 @@ impl StreamSpecifier {
             }
 
             StreamListType::GroupId => {
-                if fmt_ctx_ref.nb_stream_groups == 0 || fmt_ctx_ref.stream_groups.is_null() {
-                    log::warn!("No stream groups present, stream specifier can never match",);
-                    return false;
-                }
-                // Find the group with matching ID
-                let groups = std::slice::from_raw_parts(
+                let Some(groups) = crate::core::ffi_slice::slice_from_raw_parts(
                     fmt_ctx_ref.stream_groups,
                     fmt_ctx_ref.nb_stream_groups as usize,
-                );
+                ) else {
+                    log::warn!("No stream groups present, stream specifier can never match");
+                    return false;
+                };
+                if groups.is_empty() {
+                    log::warn!("No stream groups present, stream specifier can never match");
+                    return false;
+                }
                 let group = groups
                     .iter()
                     .find(|&&g| !g.is_null() && (*g).id == self.list_id);
@@ -478,18 +485,18 @@ impl StreamSpecifier {
             }
 
             StreamListType::GroupIdx => {
-                if fmt_ctx_ref.nb_stream_groups == 0 || fmt_ctx_ref.stream_groups.is_null() {
-                    log::warn!("No stream groups present, stream specifier can never match",);
+                let Some(groups) = crate::core::ffi_slice::slice_from_raw_parts(
+                    fmt_ctx_ref.stream_groups,
+                    fmt_ctx_ref.nb_stream_groups as usize,
+                ) else {
+                    log::warn!("No stream groups present, stream specifier can never match");
+                    return false;
+                };
+                if groups.is_empty() {
+                    log::warn!("No stream groups present, stream specifier can never match");
                     return false;
                 }
-                // Access group by index
-                if self.list_id >= 0
-                    && (self.list_id as usize) < fmt_ctx_ref.nb_stream_groups as usize
-                {
-                    let groups = std::slice::from_raw_parts(
-                        fmt_ctx_ref.stream_groups,
-                        fmt_ctx_ref.nb_stream_groups as usize,
-                    );
+                if self.list_id >= 0 && (self.list_id as usize) < groups.len() {
                     let g = groups[self.list_id as usize];
                     if !g.is_null() {
                         let grp = &*g;
@@ -508,17 +515,27 @@ impl StreamSpecifier {
         };
 
         let mut nb_matched = 0;
+        let Some(all_streams) = crate::core::ffi_slice::slice_from_raw_parts(
+            fmt_ctx_ref.streams,
+            fmt_ctx_ref.nb_streams as usize,
+        ) else {
+            return false;
+        };
 
         for i in start_stream..nb_streams {
-            // Get the candidate stream
             let candidate_ptr = if let Some(group) = group {
-                let streams = std::slice::from_raw_parts(group.streams, group.nb_streams as usize);
+                let Some(streams) = crate::core::ffi_slice::slice_from_raw_parts(
+                    group.streams,
+                    group.nb_streams as usize,
+                ) else {
+                    continue;
+                };
                 if i < streams.len() && !streams[i].is_null() {
-                    let all_streams = std::slice::from_raw_parts(
-                        fmt_ctx_ref.streams,
-                        fmt_ctx_ref.nb_streams as usize,
-                    );
-                    let stream_index = (*streams[i]).index as usize;
+                    let raw_idx = (*streams[i]).index;
+                    if raw_idx < 0 {
+                        continue;
+                    }
+                    let stream_index = raw_idx as usize;
                     if stream_index < all_streams.len() {
                         all_streams[stream_index]
                     } else {
@@ -528,15 +545,13 @@ impl StreamSpecifier {
                     continue;
                 }
             } else if let Some(program) = program {
-                let indices = std::slice::from_raw_parts(
+                let Some(indices) = crate::core::ffi_slice::slice_from_raw_parts(
                     program.stream_index,
                     program.nb_stream_indexes as usize,
-                );
+                ) else {
+                    continue;
+                };
                 if i < indices.len() {
-                    let all_streams = std::slice::from_raw_parts(
-                        fmt_ctx_ref.streams,
-                        fmt_ctx_ref.nb_streams as usize,
-                    );
                     let stream_index = indices[i] as usize;
                     if stream_index < all_streams.len() {
                         all_streams[stream_index]
@@ -546,16 +561,10 @@ impl StreamSpecifier {
                 } else {
                     continue;
                 }
+            } else if i < all_streams.len() {
+                all_streams[i]
             } else {
-                let all_streams = std::slice::from_raw_parts(
-                    fmt_ctx_ref.streams,
-                    fmt_ctx_ref.nb_streams as usize,
-                );
-                if i < all_streams.len() {
-                    all_streams[i]
-                } else {
-                    continue;
-                }
+                continue;
             };
 
             if candidate_ptr.is_null() {

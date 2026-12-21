@@ -549,6 +549,13 @@ pub mod filter;
 /// ```
 pub(crate) mod metadata;
 
+/// Pure-Rust video plane geometry validation aligned with FFmpeg's
+/// `libavutil/frame.h` (`data[]` / `linesize[]`) and `libavutil/imgutils.h`
+/// (`bytewidth`, `height`, `AV_CEIL_RSHIFT`).
+pub(crate) mod blend_math;
+pub(crate) mod ffi_slice;
+pub(crate) mod plane_layout;
+
 /// The **analysis** module surfaces typed detection results: native Rust crop /
 /// letterbox detection plus FFmpeg metadata from `blackdetect`,
 /// `silencedetect`, `scdet`, and `ebur128`.
@@ -568,14 +575,15 @@ pub mod cli;
 static INIT_FFMPEG: std::sync::Once = std::sync::Once::new();
 
 extern "C" fn cleanup() {
-    let _ = std::panic::catch_unwind(|| {
+    if let Err(payload) = std::panic::catch_unwind(|| {
         hwaccel::hw_device_free_all();
+        // SAFETY: process-exit cleanup after schedulers stop; see TCB-FFI-010.
         unsafe {
             ffmpeg_sys_next::avformat_network_deinit();
         }
-
-        log::debug!("FFmpeg cleaned up");
-    });
+    }) {
+        crate::core::packet_sink::dispose_panic_payload(payload);
+    }
 }
 
 // C adjusts an array-typed `va_list` parameter to a pointer. Bindgen preserves
@@ -765,17 +773,19 @@ impl Drop for FfmpegLogScope {
 }
 
 fn defer_ffmpeg_log(level: log::Level, args: std::fmt::Arguments<'_>) -> bool {
-    DEFERRED_FFMPEG_LOGS.with(|stacks| {
-        let mut stacks = stacks.borrow_mut();
-        let Some(records) = stacks.last_mut() else {
-            return false;
-        };
-        records.push(DeferredFfmpegLog {
-            level,
-            message: args.to_string(),
-        });
-        true
-    })
+    DEFERRED_FFMPEG_LOGS
+        .try_with(|stacks| {
+            let mut stacks = stacks.borrow_mut();
+            let Some(records) = stacks.last_mut() else {
+                return false;
+            };
+            records.push(DeferredFfmpegLog {
+                level,
+                message: args.to_string(),
+            });
+            true
+        })
+        .unwrap_or(false) // fallback-ok: thread-local storage may be torn down during exit
 }
 
 unsafe extern "C" fn ffmpeg_log_callback(
@@ -812,7 +822,11 @@ unsafe extern "C" fn ffmpeg_log_callback(
         &mut state.print_prefix,
     );
 
-    let Ok(msg) = std::ffi::CStr::from_ptr(buffer.as_ptr() as *const libc::c_char).to_str() else {
+    buffer[buffer.len() - 1] = 0;
+    let Ok(msg) = std::ffi::CStr::from_bytes_until_nul(&buffer) else {
+        return;
+    };
+    let Ok(msg) = msg.to_str() else {
         return;
     };
     let trimmed_msg = msg.trim_end_matches(['\n', '\r']);
@@ -820,7 +834,7 @@ unsafe extern "C" fn ffmpeg_log_callback(
     // Fold consecutive duplicates, like ffmpeg CLI's AV_LOG_SKIP_REPEATED
     // (e.g. per-frame h264 decode errors after a mid-GOP seek).
     if level == state.last_level && trimmed_msg == state.last_msg {
-        state.repeated += 1;
+        state.repeated = state.repeated.saturating_add(1);
         return;
     }
     let flush_repeated = if state.repeated > 0 {

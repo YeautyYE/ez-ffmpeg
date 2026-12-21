@@ -264,7 +264,28 @@ struct RunningGuard {
     // released its slot: FfmpegScheduler's ffmpeg_context field (the other Arc holder)
     // drops BEFORE this guard, while threads may still be inside blocking
     // I/O whose AVIOInterruptCB points into this allocation.
-    _interrupt_state: Arc<crate::core::context::InterruptState>,
+    _interrupt_state: Option<Arc<crate::core::context::InterruptState>>,
+}
+
+impl crate::core::context::callback_lifecycle::SchedulerLifecycleOps for RunningGuard {
+    fn publish_terminal_status(&mut self) {
+        self.status.store(STATUS_END, Ordering::Release);
+    }
+
+    fn wake_waiters(&mut self) {
+        notify_pause_waiters();
+        for waiter in &self.demux_waiters {
+            waiter.set(false);
+        }
+    }
+
+    fn wait_for_all_workers_closing_contexts(&mut self) {
+        self.thread_sync.wait_for_all_threads();
+    }
+
+    fn drop_interrupt_state_arc(&mut self) {
+        drop(self._interrupt_state.take());
+    }
 }
 
 impl Drop for RunningGuard {
@@ -273,28 +294,11 @@ impl Drop for RunningGuard {
     /// a blocking custom-IO callback never dereferences freed state. Finalization
     /// on a normal teardown is best-effort, not guaranteed here.
     fn drop(&mut self) {
-        // Always ensure STATUS_END is set
-        if !is_stopping(self.status.load(Ordering::Acquire)) {
-            log::debug!("Drop called, setting STATUS_END");
-            self.status.store(STATUS_END, Ordering::Release);
-        }
-
-        // Wake any paused workers so they observe the terminal state (conc-06).
-        notify_pause_waiters();
-
-        // Wake choked demuxers AFTER publishing the terminal state: the
-        // waiter re-checks the status and exits (matches FFmpeg sch_stop,
-        // which unchokes every demuxer after setting terminate).
-        for waiter in &self.demux_waiters {
-            waiter.set(false);
-        }
-
-        // Always wait for all tracked workers to release their slots
-        // This is safe to call multiple times - if the counter is already zero,
-        // wait_for_all_threads() returns immediately without blocking.
-        // This ensures cleanup works correctly after both abort() and stop().
-        log::debug!("Drop waiting for tracked workers to release their slots");
-        self.thread_sync.wait_for_all_threads();
+        let already_stopping = is_stopping(self.status.load(Ordering::Acquire));
+        crate::core::context::callback_lifecycle::run_scheduler_interrupt_teardown(
+            self,
+            already_stopping,
+        );
     }
 }
 
@@ -937,7 +941,7 @@ impl FfmpegScheduler<Initialization> {
             status: running_scheduler.status.clone(),
             thread_sync: running_scheduler.thread_sync.clone(),
             demux_waiters,
-            _interrupt_state: running_scheduler.ffmpeg_context.interrupt_state.clone(),
+            _interrupt_state: Some(running_scheduler.ffmpeg_context.interrupt_state.clone()),
         });
         // Test-only: the sentinel release below must find this installation
         // already done; tests pin that ordering through the real start().

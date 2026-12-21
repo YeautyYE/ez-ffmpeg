@@ -157,10 +157,6 @@ pub(crate) struct LumaView<'a> {
     _borrow: PhantomData<&'a [u8]>,
 }
 
-// SAFETY: `LumaView` only reads pixels. The filter pipeline is `Send` per
-// frame; we never share `&LumaView` across threads.
-unsafe impl<'a> Send for LumaView<'a> {}
-
 impl<'a> LumaView<'a> {
     /// True for null / props-only flush markers that must not consume
     /// `skip_initial` and must not run format validation.
@@ -276,70 +272,33 @@ impl<'a> LumaView<'a> {
                     "allocated width * bytes_per_sample overflow",
                 ))?;
         let linesize = (*p).linesize[0] as isize;
-        let abs_stride = linesize.unsigned_abs();
-        if abs_stride < min_stride_alloc {
-            return Err(CropFrameError::InvalidGeometry(
-                "linesize[0] is smaller than width * bytes_per_sample",
-            ));
-        }
-        let _ = min_stride;
-
-        let bps_i = isize::try_from(bps)
-            .map_err(|_| CropFrameError::InvalidGeometry("bytes_per_sample does not fit isize"))?;
-        let max_x = isize::try_from(vis_w.saturating_sub(1))
-            .map_err(|_| CropFrameError::InvalidGeometry("visible width does not fit isize"))?;
-        let max_y = isize::try_from(vis_h.saturating_sub(1))
-            .map_err(|_| CropFrameError::InvalidGeometry("visible height does not fit isize"))?;
-        let last_row = max_y
-            .checked_mul(linesize)
+        let crop_left_bytes = (crop_left as usize)
+            .checked_mul(bps)
             .ok_or(CropFrameError::InvalidGeometry(
-                "row offset overflows isize",
+                "crop_left * bytes_per_sample overflow",
             ))?;
-        let last_col = max_x
-            .checked_mul(bps_i)
-            .ok_or(CropFrameError::InvalidGeometry(
-                "sample offset overflows isize",
-            ))?;
-        let _ = last_row
-            .checked_add(last_col)
-            .ok_or(CropFrameError::InvalidGeometry(
-                "luma sample address overflows isize",
-            ))?;
+        let layout = crate::core::plane_layout::PlaneLayout::validate_cropped(
+            min_stride_alloc,
+            min_stride,
+            vis_h as usize,
+            crop_top as usize,
+            crop_left_bytes,
+            linesize,
+            crate::core::plane_layout::NegativeStridePolicy::Allow,
+        )
+        .map_err(|err| match err {
+            crate::core::plane_layout::PlaneLayoutError::StrideTooSmall
+            | crate::core::plane_layout::PlaneLayoutError::InvalidStride => {
+                CropFrameError::InvalidGeometry(
+                    "linesize[0] is smaller than width * bytes_per_sample",
+                )
+            }
+            _ => CropFrameError::InvalidGeometry("luma sample address overflows isize"),
+        })?;
 
         let origin_x = crop_left as i32;
         let origin_y = crop_top as i32;
-        let row0 =
-            if linesize >= 0 {
-                let row_bytes = (crop_top as usize).checked_mul(abs_stride).ok_or(
-                    CropFrameError::InvalidGeometry("crop_top * linesize overflow"),
-                )?;
-                let col_bytes = (crop_left as usize).checked_mul(bps).ok_or(
-                    CropFrameError::InvalidGeometry("crop_left * bytes_per_sample overflow"),
-                )?;
-                let off =
-                    row_bytes
-                        .checked_add(col_bytes)
-                        .ok_or(CropFrameError::InvalidGeometry(
-                            "visible-origin pointer overflow",
-                        ))?;
-                (*p).data[0].add(off)
-            } else {
-                // Negative stride: data[0] already points at the first displayed
-                // row. Move down `crop_top` displayed rows (which is toward lower
-                // addresses) and right `crop_left` samples.
-                let crop_top_i = isize::try_from(crop_top)
-                    .map_err(|_| CropFrameError::InvalidGeometry("crop_top does not fit isize"))?;
-                let row_off =
-                    crop_top_i
-                        .checked_mul(linesize)
-                        .ok_or(CropFrameError::InvalidGeometry(
-                            "crop_top * linesize overflow",
-                        ))?;
-                let col_bytes = (crop_left as usize).checked_mul(bps).ok_or(
-                    CropFrameError::InvalidGeometry("crop_left * bytes_per_sample overflow"),
-                )?;
-                (*p).data[0].offset(row_off).add(col_bytes)
-            };
+        let row0 = (*p).data[0].offset(layout.origin_offset);
 
         let range = match desc.forced_range {
             Some(r) => r,
@@ -388,47 +347,33 @@ impl<'a> LumaView<'a> {
         let min_row = (width as usize)
             .checked_mul(bps)
             .ok_or(CropFrameError::InvalidGeometry("row size overflow"))?;
-        let abs_stride = stride.unsigned_abs();
-        if abs_stride < min_row {
-            return Err(CropFrameError::InvalidGeometry("stride too small"));
-        }
-        let needed = (height as usize - 1)
-            .checked_mul(abs_stride)
-            .and_then(|v| v.checked_add(min_row))
-            .ok_or(CropFrameError::InvalidGeometry("buffer size overflow"))?;
-        if bytes.len() < needed {
+        let layout = crate::core::plane_layout::PlaneLayout::validate(
+            min_row,
+            height as usize,
+            stride,
+            crate::core::plane_layout::NegativeStridePolicy::Allow,
+        )
+        .map_err(|err| match err {
+            crate::core::plane_layout::PlaneLayoutError::StrideTooSmall
+            | crate::core::plane_layout::PlaneLayoutError::InvalidStride => {
+                CropFrameError::InvalidGeometry("stride too small")
+            }
+            _ => CropFrameError::InvalidGeometry("luma sample address overflows isize"),
+        })?;
+        if bytes.len() < layout.tight_byte_len {
             return Err(CropFrameError::InvalidGeometry(
                 "buffer shorter than height * stride",
             ));
         }
-        let bps_i = isize::try_from(bps)
-            .map_err(|_| CropFrameError::InvalidGeometry("bytes_per_sample does not fit isize"))?;
-        let max_x = isize::try_from(width.saturating_sub(1))
-            .map_err(|_| CropFrameError::InvalidGeometry("visible width does not fit isize"))?;
-        let max_y = isize::try_from(height.saturating_sub(1))
-            .map_err(|_| CropFrameError::InvalidGeometry("visible height does not fit isize"))?;
-        let last_row = max_y
-            .checked_mul(stride)
-            .ok_or(CropFrameError::InvalidGeometry(
-                "row offset overflows isize",
-            ))?;
-        let last_col = max_x
-            .checked_mul(bps_i)
-            .ok_or(CropFrameError::InvalidGeometry(
-                "sample offset overflows isize",
-            ))?;
-        let _ = last_row
-            .checked_add(last_col)
-            .ok_or(CropFrameError::InvalidGeometry(
-                "luma sample address overflows isize",
-            ))?;
         let base = if stride >= 0 {
             bytes.as_ptr()
         } else {
-            // Display row 0 is the last stored row.
-            let off = (height as usize - 1).checked_mul(abs_stride).ok_or(
-                CropFrameError::InvalidGeometry("negative-stride origin overflow"),
-            )?;
+            let off = (height as usize - 1)
+                .checked_mul(stride.unsigned_abs())
+                .ok_or(CropFrameError::InvalidGeometry(
+                    "negative-stride origin overflow",
+                ))?;
+            // SAFETY: `off <= layout.tight_byte_len <= bytes.len()`.
             unsafe { bytes.as_ptr().add(off) }
         };
         Ok(Self {

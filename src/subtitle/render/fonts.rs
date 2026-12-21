@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// One loadable face: shared bytes plus the face index inside the file.
 #[derive(Clone)]
 pub(crate) struct FaceRef {
-    pub data: Arc<Vec<u8>>,
+    pub data: Arc<[u8]>,
     pub index: u32,
 }
 
@@ -30,7 +30,7 @@ pub(crate) struct LoadedFace {
     // declaration order); the Arc-backed bytes therefore outlive the borrow
     // for the whole life of the face, and are never mutated while it lives.
     face: rustybuzz::Face<'static>,
-    _data: Arc<Vec<u8>>,
+    _data: Arc<[u8]>,
 }
 
 impl LoadedFace {
@@ -119,7 +119,7 @@ impl FontStore {
     /// Registers an in-memory font (container attachment or `[Fonts]`
     /// entry). Invalid font data is skipped with a log line, like libass.
     pub(crate) fn add_memory_font(&mut self, name: &str, data: Vec<u8>) {
-        let data = Arc::new(data);
+        let data: Arc<[u8]> = Arc::from(data);
         let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
         let mut any = false;
         for index in 0..count {
@@ -162,7 +162,7 @@ impl FontStore {
     fn load_font_file(&mut self, path: &std::path::Path) {
         match std::fs::read(path) {
             Ok(data) => {
-                let data = Arc::new(data);
+                let data: Arc<[u8]> = Arc::from(data);
                 let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
                 let mut any = false;
                 for index in 0..count {
@@ -183,7 +183,7 @@ impl FontStore {
         }
     }
 
-    fn push_face(&mut self, data: Arc<Vec<u8>>, index: u32) -> bool {
+    fn push_face(&mut self, data: Arc<[u8]>, index: u32) -> bool {
         let Ok(face) = ttf_parser::Face::parse(&data, index) else {
             return false;
         };
@@ -292,18 +292,18 @@ impl FontStore {
         let (source, index) = db.face_source(id)?;
         match source {
             fontdb::Source::Binary(bin) => Some(FaceRef {
-                data: Arc::new(bin.as_ref().as_ref().to_vec()),
+                data: Arc::from(bin.as_ref().as_ref()),
                 index,
             }),
             fontdb::Source::File(path) => {
                 let data = std::fs::read(&path).ok()?;
                 Some(FaceRef {
-                    data: Arc::new(data),
+                    data: Arc::from(data),
                     index,
                 })
             }
             fontdb::Source::SharedFile(_, bin) => Some(FaceRef {
-                data: Arc::new(bin.as_ref().as_ref().to_vec()),
+                data: Arc::from(bin.as_ref().as_ref()),
                 index,
             }),
         }
@@ -410,5 +410,38 @@ mod tests {
     fn empty_store_without_system_fonts_returns_none() {
         let store = FontStore::new(false);
         assert!(store.select("Arial", FaceRequest::from_ass(0, 0)).is_none());
+    }
+
+    #[test]
+    fn loaded_face_arc_slice_rejects_invalid_and_survives_move() {
+        let empty = FaceRef {
+            data: Arc::from([] as [u8; 0]),
+            index: 0,
+        };
+        assert!(LoadedFace::parse(&empty).is_none());
+        let bad = FaceRef {
+            data: Arc::from([1u8, 2, 3, 4]),
+            index: 0,
+        };
+        assert!(LoadedFace::parse(&bad).is_none());
+
+        let Some(path) = test_util::test_font() else {
+            eprintln!("skipping move test: no known test font present on this machine");
+            return;
+        };
+        let bytes: Arc<[u8]> = Arc::from(std::fs::read(path).expect("read test font"));
+        let face_ref = FaceRef {
+            data: bytes,
+            index: 0,
+        };
+        let loaded = LoadedFace::parse(&face_ref).expect("parse test font");
+        let expected_glyphs = loaded.face().number_of_glyphs();
+        assert!(expected_glyphs > 0);
+        let boxed = Box::new(loaded);
+        let moved = *boxed;
+        drop(face_ref);
+        assert_eq!(moved.face().number_of_glyphs(), expected_glyphs);
+        assert_eq!(moved.shaper().number_of_glyphs(), expected_glyphs);
+        drop(moved);
     }
 }

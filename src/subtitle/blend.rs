@@ -126,8 +126,8 @@ impl SampleFormat {
     /// `(0x101*o + 2) >> 8` in `[0, 0x100]`.
     pub(crate) fn alpha_fixed(self, opacity: u8) -> u32 {
         match self {
-            SampleFormat::U8 => (0x10307 * u32::from(opacity) + 0x3) >> 8,
-            SampleFormat::U16Le => (0x101 * u32::from(opacity) + 0x2) >> 8,
+            SampleFormat::U8 => crate::core::blend_math::alpha_fixed_u8(opacity),
+            SampleFormat::U16Le => crate::core::blend_math::alpha_fixed_u16(opacity),
         }
     }
 
@@ -172,7 +172,7 @@ impl Sample for SampleU8 {
     }
     #[inline(always)]
     fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
-        ((0x0101_0101 - alpha) * dst + alpha * src) >> 24
+        crate::core::blend_math::blend_u8_sample(dst, src, alpha)
     }
 }
 
@@ -190,7 +190,7 @@ impl Sample for SampleU16Le {
     }
     #[inline(always)]
     fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
-        ((0x0001_0001 - alpha) * dst + alpha * src) >> 16
+        crate::core::blend_math::blend_u16_sample(dst, src, alpha)
     }
 }
 

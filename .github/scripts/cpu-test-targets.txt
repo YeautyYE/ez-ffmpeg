@@ -29,4 +29,5 @@ packet_sink_job_failure
 http_input
 crop_detection
 custom_io_hardening
+ffi_contracts
 default_tree

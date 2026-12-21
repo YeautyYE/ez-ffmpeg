@@ -250,13 +250,6 @@ impl StagingSlot {
             .bind
     }
 
-    /// Drops any cached direct-pack bind group. Called before a slot is lent
-    /// out in a zero-copy frame, so a long-lived downstream frame does not pin
-    /// a stale `out_view` through the cached bind group.
-    pub(crate) fn clear_direct_pack_bind(&mut self) {
-        self.direct_pack_bind = None;
-    }
-
     /// Drops the cached direct-pack bind group only when it was built for a
     /// previous resource generation. A STALE bind lent out inside a
     /// zero-copy frame would pin the rebuilt-away `out_view` for the

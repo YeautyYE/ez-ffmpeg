@@ -281,8 +281,8 @@ pub(super) unsafe fn configure_filtergraph(
 
         ofp.sample_rate = av_buffersink_get_sample_rate(ofp.filter);
 
-        av_channel_layout_uninit(&mut ofp.opts.ch_layout);
-        ret = av_buffersink_get_ch_layout(ofp.filter, &mut ofp.opts.ch_layout);
+        ofp.opts.ch_layout.reset_uninit();
+        ret = av_buffersink_get_ch_layout(ofp.filter, ofp.opts.ch_layout.as_mut());
         if ret < 0 {
             cleanup_filtergraph(graph, ifps, ofps);
             return Err(Error::FilterGraph(FilterGraphOperationError::ParseError(
@@ -316,11 +316,15 @@ pub(super) unsafe fn configure_filtergraph(
             }
             let mut nb_sd = 0;
             let sd_arr = av_buffersink_get_side_data(ofp.filter, &mut nb_sd);
-            for j in 0..nb_sd {
-                let err = merged.push_clone(
-                    *sd_arr.offset(j as isize),
-                    AV_FRAME_SIDE_DATA_FLAG_REPLACE as u32,
-                );
+            let sd_entries = usize::try_from(nb_sd)
+                .ok()
+                .and_then(|n| crate::core::ffi_slice::slice_from_raw_parts(sd_arr, n))
+                .unwrap_or(&[]); // fallback-ok: empty or inconsistent sink side-data table
+            for &sd in sd_entries {
+                if sd.is_null() {
+                    continue;
+                }
+                let err = merged.push_clone(sd, AV_FRAME_SIDE_DATA_FLAG_REPLACE as u32);
                 if err < 0 {
                     cleanup_filtergraph(graph, ifps, ofps);
                     return Err(Error::FilterGraph(
@@ -533,7 +537,11 @@ unsafe fn configure_output_audio_filter(
         ofp.opts.sample_rate,
         ofp.opts.sample_rates.clone(),
     );
-    choose_channel_layouts(&mut bprint, ofp.opts.ch_layout, ofp.opts.ch_layouts.clone());
+    choose_channel_layouts(
+        &mut bprint,
+        ofp.opts.ch_layout.as_ref(),
+        ofp.opts.ch_layouts.as_deref(),
+    );
 
     if bprint.len >= bprint.size {
         av_bprint_finalize(&mut bprint, null_mut());
@@ -783,15 +791,15 @@ fn choose_sample_rates(bprint: &mut AVBPrint, rate: i32, rates: Option<Vec<i32>>
 #[cfg(not(docsrs))]
 fn choose_channel_layouts(
     bprint: &mut AVBPrint,
-    layout: AVChannelLayout,
-    layouts: Option<Vec<AVChannelLayout>>,
+    layout: &AVChannelLayout,
+    layouts: Option<&[AVChannelLayout]>,
 ) {
     unsafe {
-        let ret = av_channel_layout_check(&layout as *const AVChannelLayout);
+        let ret = av_channel_layout_check(layout as *const AVChannelLayout);
         if ret != 0 {
             let channel_layouts_str = CString::new("channel_layouts=").unwrap();
             av_bprintf(bprint, channel_layouts_str.as_ptr());
-            av_channel_layout_describe_bprint(&layout, bprint);
+            av_channel_layout_describe_bprint(layout, bprint);
         } else if let Some(layouts) = layouts {
             if layouts.is_empty() {
                 return;
@@ -805,7 +813,7 @@ fn choose_channel_layouts(
                     break;
                 }
 
-                av_channel_layout_describe_bprint(&l, bprint);
+                av_channel_layout_describe_bprint(l, bprint);
                 if !bprint.str_.is_null() {
                     let pipe_str = CString::new("|").unwrap();
                     av_bprintf(bprint, pipe_str.as_ptr());
@@ -1166,15 +1174,19 @@ unsafe fn configure_input_audio_filter(
         );
     }
 
-    if av_channel_layout_check(&ifp.ch_layout) != 0
-        && ifp.ch_layout.order != AV_CHANNEL_ORDER_UNSPEC
+    if av_channel_layout_check(ifp.ch_layout.as_ref()) != 0
+        && ifp.ch_layout.as_ref().order != AV_CHANNEL_ORDER_UNSPEC
     {
         let channel_layout_str = CString::new(":channel_layout=").unwrap();
         av_bprintf(&mut args, channel_layout_str.as_ptr());
-        av_channel_layout_describe_bprint(&ifp.ch_layout, &mut args);
+        av_channel_layout_describe_bprint(ifp.ch_layout.as_ref(), &mut args);
     } else {
         let channels_fmt = CString::new(":channels=%d").unwrap();
-        av_bprintf(&mut args, channels_fmt.as_ptr(), ifp.ch_layout.nb_channels);
+        av_bprintf(
+            &mut args,
+            channels_fmt.as_ptr(),
+            ifp.ch_layout.as_ref().nb_channels,
+        );
     }
 
     let name = format!("graph_{fg_index}_in_{}", ifp.opts.name);

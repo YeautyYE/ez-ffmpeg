@@ -171,14 +171,10 @@ unsafe fn open_output_file(
                 },
             );
             if avio_ctx.is_null() {
-                av_freep(&mut avio_ctx_buffer as *mut _ as *mut c_void);
-                // avio_alloc_context never took ownership: reclaim the Box.
-                let callback_state_panicked = crate::core::context::dispose_output_opaque_callbacks(
+                crate::core::context::rollback_output_avio_alloc_live(
+                    &mut avio_ctx_buffer,
                     opaque as *mut OutputOpaque,
                 );
-                if callback_state_panicked {
-                    panic!("custom-IO output callback state panicked during teardown");
-                }
                 return Err(OpenOutputError::OutOfMemory.into());
             }
 
@@ -636,55 +632,44 @@ pub(super) unsafe extern "C" fn write_packet_wrapper(
     buf: *const u8,
     buf_size: libc::c_int,
 ) -> libc::c_int {
-    // buf_size is a C int: a non-positive value must not be cast to usize
-    // (it would produce a giant slice length).
-    if buf.is_null() || buf_size <= 0 {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
+    let eio = ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
+    if opaque.is_null() {
+        return eio;
     }
     let context = &mut *(opaque as *mut OutputOpaque);
-    if context.poisoned {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
-    }
-
-    let slice = std::slice::from_raw_parts(buf, buf_size as usize);
-
-    // The user write closure runs across the extern "C" boundary: an unwinding
-    // panic here is UB (or a hard process abort under the default Rust ABI), so
-    // contain it and surface a normal I/O error to FFmpeg instead. The panic
-    // also poisons the opaque: the closure's state is torn, and some muxers
-    // ignore individual I/O failures (mov ignores the trailer seek result), so
-    // only failing every subsequent callback reliably fails the job.
-    //
-    // Short writes are resubmitted: avio treats any non-negative return as
-    // "the whole buffer went out", so a closure that wrote only part of the
-    // slice (an io::Write-style sink, a socket under pressure) used to lose
-    // the remainder SILENTLY — a corrupt file that still reports success.
-    // Loop on the remainder like io::Write::write_all; zero-progress and
-    // over-claimed returns become EIO.
-    let mut written = 0usize;
-    while written < slice.len() {
-        let remaining = &slice[written..];
-        let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (context.write)(remaining)
-        })) {
-            Ok(ret) => ret,
-            Err(payload) => {
-                context.poisoned = true;
-                crate::core::packet_sink::dispose_panic_payload(payload);
-                return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
+    let write_cb = &mut context.write;
+    crate::core::context::callback_lifecycle::dispatch_avio_call(
+        &mut context.poisoned,
+        buf.is_null() || buf_size <= 0,
+        eio,
+        || {
+            // SAFETY: `buf` is non-null and valid for `buf_size` readable bytes
+            // per AVIO contract.
+            let slice = std::slice::from_raw_parts(buf, buf_size as usize);
+            let mut written = 0usize;
+            while written < slice.len() {
+                let remaining = &slice[written..];
+                let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    write_cb(remaining)
+                })) {
+                    Ok(ret) => ret,
+                    Err(payload) => {
+                        crate::core::packet_sink::dispose_panic_payload(payload);
+                        return Err(());
+                    }
+                };
+                if ret < 0 {
+                    return Ok(ret);
+                }
+                if ret == 0 || ret as usize > remaining.len() {
+                    return Ok(eio);
+                }
+                written += ret as usize;
             }
-        };
-        if ret < 0 {
-            return ret;
-        }
-        if ret == 0 || ret as usize > remaining.len() {
-            // No progress (write_all semantics: a Ok(0) sink is broken) or a
-            // forged length past the buffer: both are I/O faults.
-            return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
-        }
-        written += ret as usize;
-    }
-    buf_size
+            Ok(buf_size)
+        },
+    )
+    .unwrap_or_else(|e| e)
 }
 
 pub(super) unsafe extern "C" fn seek_output_packet_wrapper(
@@ -692,27 +677,32 @@ pub(super) unsafe extern "C" fn seek_output_packet_wrapper(
     offset: i64,
     whence: libc::c_int,
 ) -> i64 {
+    let eio = ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO) as i64;
+    if opaque.is_null() {
+        return eio;
+    }
     let context = &mut *(opaque as *mut OutputOpaque);
-    if context.poisoned {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO) as i64;
-    }
-
-    if let Some(seek_func) = &mut context.seek {
-        // Contain panics across the extern "C" boundary and poison the opaque;
-        // EIO instead of ESPIPE for the same reasons as the input-side seek.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (*seek_func)(offset, whence)
-        })) {
-            Ok(ret) => ret,
-            Err(payload) => {
-                context.poisoned = true;
-                crate::core::packet_sink::dispose_panic_payload(payload);
-                ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO) as i64
+    let seek_opt = &mut context.seek;
+    crate::core::context::callback_lifecycle::dispatch_avio_call(
+        &mut context.poisoned,
+        false,
+        eio,
+        || {
+            let Some(seek_func) = seek_opt else {
+                return Ok(ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::ESPIPE) as i64);
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (*seek_func)(offset, whence)
+            })) {
+                Ok(ret) => Ok(ret),
+                Err(payload) => {
+                    crate::core::packet_sink::dispose_panic_payload(payload);
+                    Err(())
+                }
             }
-        }
-    } else {
-        ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::ESPIPE) as i64
-    }
+        },
+    )
+    .unwrap_or_else(|e| e)
 }
 
 /// Single-image convenience, equivalent to `ffmpeg ... -frames:v 1 -update 1`.

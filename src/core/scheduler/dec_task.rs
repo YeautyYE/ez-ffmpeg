@@ -141,25 +141,23 @@ pub(crate) fn dec_init(
     // as a normal worker exit (context freed and FFmpeg workers joined, then
     // the Arc, then the slot).
     let resources = DecWorkerResources {
-        senders,
-        receiver,
-        frame_pool,
-        packet_pool,
-        dec_ctx,
-        dp_arc,
+        channels: Some(DecChannelsAndPools {
+            senders,
+            receiver,
+            frame_pool,
+            packet_pool,
+        }),
+        dec_ctx: Some(dec_ctx),
+        dp_arc: Some(dp_arc),
         subtitle_header,
-        _thread_done: thread_done,
+        _thread_done: Some(thread_done),
     };
 
     let result = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            // DROP ORDER IS LOAD-BEARING — see DecWorkerResources. Rebinding
-            // the capture as a body local ties the whole struct (and its
-            // field-order teardown) to body scope end, on return and unwind
-            // alike, with no reliance on closure-capture drop order.
             let mut resources = resources;
-            resources._thread_done.activate_in_place();
+            resources.thread_done_mut().activate_in_place();
             let input_status = false;
             let mut err_exit = false;
 
@@ -168,7 +166,7 @@ pub(crate) fn dec_init(
                     break;
                 }
 
-                let result = resources.receiver.recv_timeout(Duration::from_millis(100));
+                let result = resources.channels().receiver.recv_timeout(Duration::from_millis(100));
 
                 if is_stopping(wait_until_not_paused(&scheduler_status)) {
                     info!("Decoder receiver end command, finishing.");
@@ -204,15 +202,16 @@ pub(crate) fn dec_init(
                         }
                     }
 
+                    let dec_ctx_ptr = resources.dec_ctx_mut().as_mut_ptr();
                     if let Err(e) = packet_decode(
-                        &resources.dp_arc,
+                        resources.dp_arc(),
                         &resources.subtitle_header,
-                        resources.dec_ctx.as_mut_ptr(),
+                        dec_ctx_ptr,
                         exit_on_error,
                         packet_box,
-                        &resources.packet_pool,
-                        &resources.frame_pool,
-                        &resources.senders,
+                        &resources.channels().packet_pool,
+                        &resources.channels().frame_pool,
+                        &resources.channels().senders,
                         &scheduler_status,
                     ) {
                         if e == Error::Exit {
@@ -238,7 +237,7 @@ pub(crate) fn dec_init(
                             // and a worker blocked in get_format_callback's
                             // lock() would deadlock the park (see the invariant
                             // at DecWorkerResources).
-                            avcodec_flush_buffers(resources.dec_ctx.as_mut_ptr());
+                            avcodec_flush_buffers(resources.dec_ctx_mut().as_mut_ptr());
                         } else {
                             err_exit = true;
                             error!("Error processing packet in decoder: {e}");
@@ -255,10 +254,13 @@ pub(crate) fn dec_init(
                 // skipping it starves downstream of the finish signal.
                 // Losing the EOF marker itself only costs the last-frame
                 // duration hint.
-                if let Ok(mut frame) = resources.frame_pool.get() {
+                if let Ok(mut frame) = resources.channels().frame_pool.get() {
                     unsafe {
                         {
-                            let dp = resources.dp_arc.lock().unwrap();
+                            let dp = resources
+                                .dp_arc()
+                                .lock()
+                                .expect("invariant: DecoderParameter mutex not poisoned");
                             (*frame.as_mut_ptr()).opaque =
                                 FrameOpaque::FrameOpaqueEof as i32 as *mut c_void;
                             (*frame.as_mut_ptr()).pts = if dp.last_frame_pts == AV_NOPTS_VALUE {
@@ -270,12 +272,14 @@ pub(crate) fn dec_init(
                         }
                         let frame_box = dec_frame_to_box(
                             &resources.subtitle_header,
-                            resources.dec_ctx.as_ptr(),
+                            resources.dec_ctx().as_ptr(),
                             frame,
                         );
-                        if let Err(e) =
-                            dec_send(frame_box, &resources.frame_pool, &resources.senders)
-                        {
+                        if let Err(e) = dec_send(
+                            frame_box,
+                            &resources.channels().frame_pool,
+                            &resources.channels().senders,
+                        ) {
                             if e != Error::EOF {
                                 error!("Error signalling EOF: {e}");
                                 set_scheduler_error(&scheduler_status, &scheduler_result, e);
@@ -287,7 +291,10 @@ pub(crate) fn dec_init(
                 }
 
                 {
-                    let dp = resources.dp_arc.lock().unwrap();
+                    let dp = resources
+                                .dp_arc()
+                                .lock()
+                                .expect("invariant: DecoderParameter mutex not poisoned");
                     let err_rate = if dp.dec.frames_decoded != 0 || dp.dec.decode_errors != 0 {
                         dp.dec.decode_errors as f64
                             / (dp.dec.frames_decoded + dp.dec.decode_errors) as f64
@@ -312,8 +319,8 @@ pub(crate) fn dec_init(
 
             dec_done(
                 &resources.subtitle_header,
-                resources.dec_ctx.as_ptr(),
-                &resources.senders,
+                resources.dec_ctx().as_ptr(),
+                &resources.channels().senders,
             );
 
             // `resources` tears down at scope end (normal and unwind alike):
@@ -372,15 +379,65 @@ pub(crate) fn dec_init(
 /// - `subtitle_header`: an owned copy (see `Decoder::subtitle_header`) with no
 ///   teardown-order interaction.
 /// - `_thread_done` last: the slot is released only after the full teardown.
-struct DecWorkerResources {
+struct DecChannelsAndPools {
     senders: Vec<(Sender<FrameBox>, usize, Arc<[AtomicBool]>)>,
     receiver: Receiver<PacketBox>,
     frame_pool: ObjPool<Frame>,
     packet_pool: ObjPool<Packet>,
-    dec_ctx: CodecContext,
-    dp_arc: Arc<Mutex<DecoderParameter>>,
+}
+
+struct DecWorkerResources {
+    channels: Option<DecChannelsAndPools>,
+    dec_ctx: Option<CodecContext>,
+    dp_arc: Option<Arc<Mutex<DecoderParameter>>>,
     subtitle_header: Option<Arc<[u8]>>,
-    _thread_done: ThreadDoneGuard,
+    _thread_done: Option<ThreadDoneGuard>,
+}
+
+impl DecWorkerResources {
+    fn channels(&self) -> &DecChannelsAndPools {
+        self.channels.as_ref().expect("channels live until Drop")
+    }
+
+    fn dec_ctx(&self) -> &CodecContext {
+        self.dec_ctx.as_ref().expect("dec_ctx live until Drop")
+    }
+
+    fn dec_ctx_mut(&mut self) -> &mut CodecContext {
+        self.dec_ctx.as_mut().expect("dec_ctx live until Drop")
+    }
+
+    fn dp_arc(&self) -> &Arc<Mutex<DecoderParameter>> {
+        self.dp_arc.as_ref().expect("dp_arc live until Drop")
+    }
+
+    fn thread_done_mut(&mut self) -> &mut ThreadDoneGuard {
+        self._thread_done
+            .as_mut()
+            .expect("thread_done live until Drop")
+    }
+}
+
+impl crate::core::context::callback_lifecycle::DecoderLifecycleOps for DecWorkerResources {
+    fn free_dec_ctx_joining_workers(&mut self) {
+        drop(self.dec_ctx.take());
+    }
+
+    fn drop_dp_arc(&mut self) {
+        drop(self.dp_arc.take());
+    }
+
+    fn release_thread_done_slot(&mut self) {
+        drop(self.subtitle_header.take());
+        drop(self._thread_done.take());
+    }
+}
+
+impl Drop for DecWorkerResources {
+    fn drop(&mut self) {
+        drop(self.channels.take());
+        crate::core::context::callback_lifecycle::run_decoder_teardown(self);
+    }
 }
 
 #[cfg(docsrs)]
@@ -606,6 +663,9 @@ fn subtitle_wrap_frame(
 }
 
 unsafe extern "C" fn subtitle_free(_: *mut c_void, data: *mut u8) {
+    if data.is_null() {
+        return;
+    }
     let sub = data as *mut AVSubtitle;
     avsubtitle_free(sub);
     av_free(sub as *mut c_void);
@@ -1314,6 +1374,7 @@ unsafe extern "C" fn get_format_callback(
         }
 
         let format = *pix_fmts.add(i);
+        drop(dp);
         trace!("get pixel format: {:?}", format);
 
         format
@@ -1322,7 +1383,12 @@ unsafe extern "C" fn get_format_callback(
     match result {
         Ok(format) => format,
         Err(payload) => {
-            crate::util::thread_synchronizer::report_worker_callback_panic();
+            let reported = std::panic::catch_unwind(|| {
+                crate::util::thread_synchronizer::report_worker_callback_panic();
+            });
+            if let Err(report_payload) = reported {
+                crate::core::packet_sink::dispose_panic_payload(report_payload);
+            }
             crate::core::packet_sink::dispose_panic_payload(payload);
             AVPixelFormat::AV_PIX_FMT_NONE
         }

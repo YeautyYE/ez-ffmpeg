@@ -86,7 +86,10 @@ impl SchWaiter {
         } else {
             0
         };
-        let mut guard = self.lock.lock().unwrap();
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Bounded waits instead of a pure condvar sleep: a worker that
         // fails publishes the terminal status via set_scheduler_error but
         // has no handle to notify this waiter — a pure wait would sleep
@@ -98,7 +101,7 @@ impl SchWaiter {
             let (g, _timeout) = self
                 .cond
                 .wait_timeout(guard, std::time::Duration::from_millis(100))
-                .unwrap();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard = g;
         }
 
@@ -114,7 +117,10 @@ impl SchWaiter {
     /// This function acquires the lock, updates the `choked` value, and notifies a single
     /// waiting thread (if any).
     pub(crate) fn set(&self, choked: bool) {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.choked.store(choked, Ordering::Release);
         self.cond.notify_one();
     }

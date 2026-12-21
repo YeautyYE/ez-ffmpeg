@@ -18,7 +18,7 @@ use ffmpeg_sys_next::{
     avformat_alloc_context, avformat_close_input, avformat_find_stream_info, avformat_open_input,
     avio_alloc_context, avio_context_free, avsubtitle_free, AVCodecContext, AVCodecID,
     AVDictionary, AVFormatContext, AVIOContext, AVMediaType, AVPacket, AVRational, AVStream,
-    AVSubtitle, AVERROR_EOF, AVFMT_FLAG_CUSTOM_IO, AVSEEK_FORCE, AVSEEK_SIZE,
+    AVSubtitle, AVERROR, AVERROR_EOF, AVFMT_FLAG_CUSTOM_IO, AVSEEK_FORCE, AVSEEK_SIZE,
     AV_CODEC_PROP_TEXT_SUB, AV_DICT_MATCH_CASE, AV_TIME_BASE_Q,
 };
 use std::ffi::CStr;
@@ -270,13 +270,14 @@ unsafe fn load_impl(
 
 /// Owns whatever `open_input` allocated; drop order matters (format context
 /// first — with `AVFMT_FLAG_CUSTOM_IO` it does not free our AVIO context).
-struct OpenInput {
+struct OpenInput<'a> {
     fmt: *mut AVFormatContext,
     avio: *mut AVIOContext,
     cursor: *mut MemCursor,
+    _borrow: std::marker::PhantomData<&'a [u8]>,
 }
 
-impl Drop for OpenInput {
+impl Drop for OpenInput<'_> {
     fn drop(&mut self) {
         // SAFETY: each handle is freed at most once and only when set; the io
         // buffer may have been reallocated by lavformat, so free whatever the
@@ -296,7 +297,7 @@ impl Drop for OpenInput {
     }
 }
 
-unsafe fn open_input(input: &LoaderInput<'_>) -> Result<OpenInput, SubtitleError> {
+unsafe fn open_input<'a>(input: &'a LoaderInput<'a>) -> Result<OpenInput<'a>, SubtitleError> {
     match input {
         LoaderInput::Path(path) => {
             let path_c = path_cstring(path).map_err(SubtitleError::Open)?;
@@ -313,6 +314,7 @@ unsafe fn open_input(input: &LoaderInput<'_>) -> Result<OpenInput, SubtitleError
                 fmt,
                 avio: null_mut(),
                 cursor: null_mut(),
+                _borrow: std::marker::PhantomData,
             })
         }
         LoaderInput::Memory(data) => {
@@ -321,6 +323,7 @@ unsafe fn open_input(input: &LoaderInput<'_>) -> Result<OpenInput, SubtitleError
                 fmt: null_mut(),
                 avio: null_mut(),
                 cursor: null_mut(),
+                _borrow: std::marker::PhantomData,
             };
             guard.cursor = Box::into_raw(Box::new(MemCursor {
                 data: data.as_ptr(),
@@ -374,7 +377,11 @@ unsafe fn open_input(input: &LoaderInput<'_>) -> Result<OpenInput, SubtitleError
 }
 
 /// Read-only cursor the custom AVIO callbacks walk over the caller's buffer.
-/// The pointed-to data is owned by the builder and outlives the loader call.
+///
+/// Lifetime contract: `OpenInput` does not carry a lifetime parameter because
+/// it holds a raw `AVFormatContext`/`AVIOContext`; callers must keep the source
+/// slice backing `data` alive and immutable until `OpenInput` drops (after
+/// `avformat_close_input` and `avio_context_free` complete).
 struct MemCursor {
     data: *const u8,
     len: usize,
@@ -382,12 +389,15 @@ struct MemCursor {
 }
 
 unsafe extern "C" fn mem_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
-    // SAFETY: `opaque` is the Box<MemCursor> installed by open_input and lives
-    // until the OpenInput guard drops (after the format context closes).
-    let cursor = unsafe { &mut *(opaque as *mut MemCursor) };
+    if opaque.is_null() || buf.is_null() {
+        return AVERROR(libc::EINVAL);
+    }
     if buf_size <= 0 {
         return 0;
     }
+    // SAFETY: `opaque` is the Box<MemCursor> installed by open_input and lives
+    // until `OpenInput<'a>` drops (after the format context closes).
+    let cursor = unsafe { &mut *(opaque as *mut MemCursor) };
     if cursor.pos >= cursor.len {
         return AVERROR_EOF;
     }
@@ -400,6 +410,9 @@ unsafe extern "C" fn mem_read(opaque: *mut c_void, buf: *mut u8, buf_size: c_int
 }
 
 unsafe extern "C" fn mem_seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
+    if opaque.is_null() {
+        return -(libc::EINVAL as i64);
+    }
     // SAFETY: see mem_read.
     let cursor = unsafe { &mut *(opaque as *mut MemCursor) };
     if whence & AVSEEK_SIZE != 0 {
@@ -407,16 +420,54 @@ unsafe extern "C" fn mem_seek(opaque: *mut c_void, offset: i64, whence: c_int) -
     }
     let base = match whence & !AVSEEK_FORCE {
         libc::SEEK_SET => 0,
-        libc::SEEK_CUR => cursor.pos as i64,
-        libc::SEEK_END => cursor.len as i64,
+        libc::SEEK_CUR => match i64::try_from(cursor.pos) {
+            Ok(v) => v,
+            Err(_) => return -(libc::EINVAL as i64),
+        },
+        libc::SEEK_END => match i64::try_from(cursor.len) {
+            Ok(v) => v,
+            Err(_) => return -(libc::EINVAL as i64),
+        },
         _ => return -(libc::EINVAL as i64),
     };
-    match base.checked_add(offset) {
-        Some(target) if target >= 0 && target as usize <= cursor.len => {
-            cursor.pos = target as usize;
+    match base
+        .checked_add(offset)
+        .and_then(|target| usize::try_from(target).ok().map(|pos| (target, pos)))
+    {
+        Some((target, pos)) if pos <= cursor.len => {
+            cursor.pos = pos;
             target
         }
         _ => -(libc::EINVAL as i64),
+    }
+}
+
+#[cfg(test)]
+mod mem_cursor_tests {
+    use super::*;
+
+    #[test]
+    fn mem_read_and_seek_guard_null_and_bounds() {
+        let data = b"hello";
+        let mut cursor = MemCursor {
+            data: data.as_ptr(),
+            len: data.len(),
+            pos: 0,
+        };
+        let mut out = [0u8; 4];
+        // SAFETY: `cursor` and `out` remain live and disjoint for the assertions below.
+        unsafe {
+            assert!(mem_read(null_mut(), out.as_mut_ptr(), 4) < 0);
+            assert!(mem_read((&mut cursor as *mut MemCursor).cast(), null_mut(), 4) < 0);
+            assert!(mem_seek(null_mut(), 0, libc::SEEK_SET) < 0);
+            assert_eq!(mem_read((&mut cursor as *mut MemCursor).cast(), out.as_mut_ptr(), 4), 4);
+            assert_eq!(&out, b"hell");
+            assert_eq!(mem_seek((&mut cursor as *mut MemCursor).cast(), 0, AVSEEK_SIZE), 5);
+            assert_eq!(mem_seek((&mut cursor as *mut MemCursor).cast(), i64::MAX, libc::SEEK_CUR), -(libc::EINVAL as i64));
+            assert_eq!(mem_seek((&mut cursor as *mut MemCursor).cast(), -10, libc::SEEK_SET), -(libc::EINVAL as i64));
+            assert_eq!(mem_seek((&mut cursor as *mut MemCursor).cast(), 1, libc::SEEK_CUR), 5);
+            assert_eq!(mem_read((&mut cursor as *mut MemCursor).cast(), out.as_mut_ptr(), 4), AVERROR_EOF);
+        }
     }
 }
 

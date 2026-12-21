@@ -268,59 +268,76 @@ mod bsd {
 
     pub type RawHandle = RawFd;
 
-    // kqueue constants
-    const EVFILT_READ: i16 = -1;
-    const EVFILT_WRITE: i16 = -2;
-
-    const EV_ADD: u16 = 0x0001;
-    const EV_DELETE: u16 = 0x0002;
-    const EV_ENABLE: u16 = 0x0004;
-    const EV_CLEAR: u16 = 0x0020; // Edge-triggered equivalent
-    const EV_EOF: u16 = 0x8000;
-    const EV_ERROR: u16 = 0x4000;
-    // Force kevent() to report each submitted change's status in the eventlist
-    // (EV_ERROR set, data = errno, 0 on success) instead of stopping at the
-    // first failure and returning a single ambiguous errno.
-    const EV_RECEIPT: u16 = 0x0040;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct Timespec {
-        tv_sec: isize,
-        tv_nsec: isize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Kevent {
+    fn make_kevent(
         ident: usize,
         filter: i16,
         flags: u16,
-        fflags: u32,
-        data: isize,
-        udata: *mut std::ffi::c_void,
+        udata: usize,
+    ) -> libc::kevent {
+        // SAFETY: `libc::kevent` is a plain C struct where zero represents an empty event.
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        ev.ident = ident as _;
+        ev.filter = filter as _;
+        ev.flags = flags as _;
+        ev.fflags = 0;
+        ev.data = 0;
+        ev.udata = udata as _;
+        ev
     }
 
-    // # Safety
-    //
-    // These FFI functions directly call BSD kqueue system calls.
-    // Callers must ensure:
-    // - `kq` is a valid kqueue descriptor created by `kqueue()`
-    // - `changelist` points to a valid array of `Kevent` with at least `nchanges` elements
-    // - `eventlist` points to a valid array with at least `nevents` capacity
-    // - `timeout` points to a valid `Timespec` or is null for blocking
-    // - File descriptors referenced in kevents are valid and not closed while registered
-    extern "C" {
-        fn kqueue() -> i32;
-        fn kevent(
-            kq: i32,
-            changelist: *const Kevent,
-            nchanges: i32,
-            eventlist: *mut Kevent,
-            nevents: i32,
-            timeout: *const Timespec,
-        ) -> i32;
-        fn close(fd: i32) -> i32;
+    fn submit_receipts(kq: RawFd, changes: &mut [libc::kevent], allow_delete_enoent: bool) -> io::Result<()> {
+        for change in changes.iter_mut() {
+            change.flags |= libc::EV_RECEIPT as u16;
+        }
+        let mut results = changes.to_vec();
+        let ret = loop {
+            // SAFETY: `kq` is owned by `self`; `changes`/`results` are valid
+            // arrays of matching length; `EV_RECEIPT` emits one receipt per change.
+            let ret = unsafe {
+                libc::kevent(
+                    kq,
+                    changes.as_ptr(),
+                    changes.len() as _,
+                    results.as_mut_ptr(),
+                    results.len() as _,
+                    std::ptr::null(),
+                )
+            };
+            if ret < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break ret;
+        };
+        if ret as usize != changes.len() {
+            return Err(io::Error::other(format!(
+                "kevent(EV_RECEIPT) returned {ret} results for {} changes",
+                changes.len()
+            )));
+        }
+        for (change, res) in changes.iter().zip(results.iter()) {
+            let expected_filter = change.filter;
+            let res_filter = res.filter;
+            let res_flags = res.flags;
+            let res_data = res.data;
+            if res_filter != expected_filter {
+                return Err(io::Error::other(format!(
+                    "kevent(EV_RECEIPT) filter mismatch: expected {expected_filter}, got {res_filter}"
+                )));
+            }
+            if (res_flags & libc::EV_ERROR) == 0 || res_data == 0 {
+                continue;
+            }
+            let is_delete = (change.flags & libc::EV_DELETE) != 0;
+            if allow_delete_enoent && is_delete && res_data as i32 == libc::ENOENT {
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(res_data as i32));
+        }
+        Ok(())
     }
 
     pub struct Poller {
@@ -329,12 +346,8 @@ mod bsd {
 
     impl Poller {
         pub fn new() -> io::Result<Self> {
-            // SAFETY: kqueue() is a safe syscall that:
-            // - Takes no pointers or external resources
-            // - Returns a new file descriptor or -1 on error
-            // - Error is checked immediately after the call
-            // Thread safety: Creating a kqueue instance is thread-safe
-            let kq = unsafe { kqueue() };
+            // SAFETY: `libc::kqueue()` takes no pointers and returns a new fd or -1.
+            let kq = unsafe { libc::kqueue() };
             if kq < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -350,53 +363,28 @@ mod bsd {
             let mut changes = Vec::with_capacity(2);
 
             if interest.readable {
-                changes.push(Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_READ,
-                    flags: EV_ADD | EV_ENABLE | EV_CLEAR,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut _,
-                });
+                changes.push(make_kevent(
+                    fd as usize,
+                    libc::EVFILT_READ as i16,
+                    (libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR) as u16,
+                    token,
+                ));
             }
 
             if interest.writable {
-                changes.push(Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_WRITE,
-                    flags: EV_ADD | EV_ENABLE | EV_CLEAR,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut _,
-                });
+                changes.push(make_kevent(
+                    fd as usize,
+                    libc::EVFILT_WRITE as i16,
+                    (libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR) as u16,
+                    token,
+                ));
             }
 
             if changes.is_empty() {
                 return Ok(());
             }
 
-            // SAFETY: kevent() for registration requires:
-            // - self.kq is valid (created in new(), owned by self)
-            // - changes.as_ptr() points to valid Kevent array with correct length
-            // - eventlist is null (we're only submitting changes, not polling)
-            // - timeout is null (no wait needed for change submission)
-            // Error is checked immediately
-            // Thread safety: Poller requires &mut self, ensuring exclusive access
-            let ret = unsafe {
-                kevent(
-                    self.kq,
-                    changes.as_ptr(),
-                    changes.len() as i32,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-
-            if ret < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            submit_receipts(self.kq, &mut changes, false)
         }
 
         pub fn modify(
@@ -409,154 +397,47 @@ mod bsd {
             // Note: We need to explicitly disable filters we don't want anymore
             let mut changes = Vec::with_capacity(2);
 
-            // For EVFILT_READ
             if interest.readable {
-                changes.push(Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_READ,
-                    flags: EV_ADD | EV_ENABLE | EV_CLEAR,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut _,
-                });
+                changes.push(make_kevent(
+                    fd as usize,
+                    libc::EVFILT_READ as i16,
+                    (libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR) as u16,
+                    token,
+                ));
             } else {
-                // Disable read filter
-                changes.push(Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_READ,
-                    flags: EV_DELETE,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                });
+                changes.push(make_kevent(
+                    fd as usize,
+                    libc::EVFILT_READ as i16,
+                    libc::EV_DELETE as u16,
+                    0,
+                ));
             }
 
-            // For EVFILT_WRITE
             if interest.writable {
-                changes.push(Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_WRITE,
-                    flags: EV_ADD | EV_ENABLE | EV_CLEAR,
-                    fflags: 0,
-                    data: 0,
-                    udata: token as *mut _,
-                });
+                changes.push(make_kevent(
+                    fd as usize,
+                    libc::EVFILT_WRITE as i16,
+                    (libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR) as u16,
+                    token,
+                ));
             } else {
-                // Disable write filter
-                changes.push(Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_WRITE,
-                    flags: EV_DELETE,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                });
+                changes.push(make_kevent(
+                    fd as usize,
+                    libc::EVFILT_WRITE as i16,
+                    libc::EV_DELETE as u16,
+                    0,
+                ));
             }
 
-            // Submit each change with EV_RECEIPT so kevent() reports the result
-            // of every change in the eventlist (EV_ERROR set, data = errno, 0 on
-            // success) without blocking. Without EV_RECEIPT, kevent() stops at the
-            // first failing change and returns one errno, so a benign ENOENT from
-            // an EV_DELETE (disabling a filter that was never enabled — routine
-            // when clearing writable interest after a flush) is indistinguishable
-            // from a real EV_ADD failure. That ambiguity forced the old code to
-            // swallow every error, which also masked genuine EV_ADD failures and
-            // stranded queued writes on the affected connection.
-            for change in changes.iter_mut() {
-                change.flags |= EV_RECEIPT;
-            }
-            let mut results = changes.clone();
-            // SAFETY: self.kq is valid (owned by self); changes/results are valid
-            // Kevent arrays of the same length; EV_RECEIPT yields one result per
-            // change; timeout is null (change submission does not wait).
-            let ret = loop {
-                let ret = unsafe {
-                    kevent(
-                        self.kq,
-                        changes.as_ptr(),
-                        changes.len() as i32,
-                        results.as_mut_ptr(),
-                        results.len() as i32,
-                        std::ptr::null(),
-                    )
-                };
-                if ret < 0 {
-                    let err = std::io::Error::last_os_error();
-                    // EINTR: a signal interrupted change submission. Retry rather
-                    // than surface an error — the caller (update_dirty_interests)
-                    // would otherwise close a healthy connection. Matches poll().
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    // A real syscall failure (bad kq, EFAULT, ...).
-                    return Err(err);
-                }
-                break ret;
-            };
-            // EV_RECEIPT reports one result per submitted change; a short receipt
-            // would leave some change unchecked (treated as success below).
-            debug_assert_eq!(
-                ret as usize,
-                changes.len(),
-                "kevent(EV_RECEIPT) returned {ret} results for {} changes",
-                changes.len()
-            );
-
-            // Fail on any real per-change error, but ignore ENOENT on an EV_DELETE
-            // (the filter we asked to disable simply was not registered).
-            for res in &results[..ret as usize] {
-                if res.flags & EV_ERROR == 0 || res.data == 0 {
-                    continue;
-                }
-                let is_delete = (res.filter == EVFILT_READ && !interest.readable)
-                    || (res.filter == EVFILT_WRITE && !interest.writable);
-                if is_delete && res.data as i32 == libc::ENOENT {
-                    continue;
-                }
-                return Err(std::io::Error::from_raw_os_error(res.data as i32));
-            }
-            Ok(())
+            submit_receipts(self.kq, &mut changes, true)
         }
 
         pub fn deregister(&mut self, fd: RawHandle) -> io::Result<()> {
-            let changes = [
-                Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_READ,
-                    flags: EV_DELETE,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                },
-                Kevent {
-                    ident: fd as usize,
-                    filter: EVFILT_WRITE,
-                    flags: EV_DELETE,
-                    fflags: 0,
-                    data: 0,
-                    udata: std::ptr::null_mut(),
-                },
+            let mut changes = [
+                make_kevent(fd as usize, libc::EVFILT_READ as i16, libc::EV_DELETE as u16, 0),
+                make_kevent(fd as usize, libc::EVFILT_WRITE as i16, libc::EV_DELETE as u16, 0),
             ];
-
-            // Ignore errors - filter might not be registered
-            // SAFETY: kevent() for deregistration requires:
-            // - self.kq is valid (created in new(), owned by self)
-            // - changes.as_ptr() points to valid Kevent array with correct length
-            // - eventlist is null (we're only submitting changes, not polling)
-            // - timeout is null (no wait needed for change submission)
-            // EV_DELETE errors are intentionally ignored (filter might not exist)
-            // Thread safety: Poller requires &mut self, ensuring exclusive access
-            unsafe {
-                kevent(
-                    self.kq,
-                    changes.as_ptr(),
-                    changes.len() as i32,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                );
-            }
-            Ok(())
+            submit_receipts(self.kq, &mut changes, true)
         }
 
         /// Waits for IO readiness and refills `events` with this wakeup's
@@ -564,9 +445,9 @@ mod bsd {
         /// `Vec` across wakeups instead of paying a fresh allocation per poll.
         pub fn poll(&mut self, timeout: Option<Duration>, events: &mut Vec<Event>) -> io::Result<()> {
             events.clear();
-            let timespec = timeout.map(|d| Timespec {
-                tv_sec: d.as_secs() as isize,
-                tv_nsec: d.subsec_nanos() as isize,
+            let timespec = timeout.map(|d| libc::timespec {
+                tv_sec: d.as_secs().try_into().unwrap_or(libc::time_t::MAX), // fallback-ok: clamp timeout durations past time_t::MAX
+                tv_nsec: d.subsec_nanos() as _,
             });
 
             let timeout_ptr = timespec
@@ -574,28 +455,18 @@ mod bsd {
                 .map(|t| t as *const _)
                 .unwrap_or(std::ptr::null());
 
-            // SAFETY: std::mem::zeroed() for Kevent array is safe because:
-            // - Kevent is a POD type with no invalid bit patterns
-            // - All zero bytes represent valid (empty) events
-            // - The array is immediately overwritten by kevent()
-            let mut raw_events: [Kevent; 256] = unsafe { std::mem::zeroed() };
+            // SAFETY: `libc::kevent` is a plain C struct; zero bytes form a valid array.
+            let mut raw_events: [libc::kevent; 256] = unsafe { std::mem::zeroed() };
 
             loop {
-                // SAFETY: kevent() for polling requires:
-                // - self.kq is valid (created in new(), owned by self)
-                // - changelist is null (no changes to submit)
-                // - raw_events.as_mut_ptr() points to valid, writable memory for 256 Kevents
-                // - raw_events.len() correctly reports the array capacity
-                // - timeout_ptr points to valid Timespec or is null for blocking
-                // Error (including EINTR) is checked immediately
-                // Thread safety: Poller requires &mut self, ensuring exclusive access
+                // SAFETY: `self.kq` is valid and owned by `self`; `raw_events` holds 256 slots.
                 let ret = unsafe {
-                    kevent(
+                    libc::kevent(
                         self.kq,
                         std::ptr::null(),
                         0,
                         raw_events.as_mut_ptr(),
-                        raw_events.len() as i32,
+                        raw_events.len() as _,
                         timeout_ptr,
                     )
                 };
@@ -613,27 +484,29 @@ mod bsd {
                 let mut event_map: HashMap<usize, Event> = HashMap::new();
 
                 for i in 0..ret as usize {
-                    let ev = &raw_events[i];
+                    let ev = raw_events[i];
                     let token = ev.udata as usize;
+                    let ev_flags = ev.flags;
+                    let ev_filter = ev.filter;
 
                     let entry = event_map.entry(token).or_insert(Event {
                         token,
                         readable: false,
                         writable: false,
-                        error: (ev.flags & EV_ERROR) != 0,
-                        hangup: (ev.flags & EV_EOF) != 0,
+                        error: (ev_flags & libc::EV_ERROR) != 0,
+                        hangup: (ev_flags & libc::EV_EOF) != 0,
                     });
 
-                    match ev.filter {
-                        EVFILT_READ => entry.readable = true,
-                        EVFILT_WRITE => entry.writable = true,
-                        _ => {}
+                    if ev_filter == libc::EVFILT_READ {
+                        entry.readable = true;
+                    } else if ev_filter == libc::EVFILT_WRITE {
+                        entry.writable = true;
                     }
 
-                    if (ev.flags & EV_ERROR) != 0 {
+                    if (ev_flags & libc::EV_ERROR) != 0 {
                         entry.error = true;
                     }
-                    if (ev.flags & EV_EOF) != 0 {
+                    if (ev_flags & libc::EV_EOF) != 0 {
                         entry.hangup = true;
                     }
                 }
@@ -646,12 +519,8 @@ mod bsd {
 
     impl Drop for Poller {
         fn drop(&mut self) {
-            // SAFETY: close() on self.kq is safe because:
-            // - self.kq is valid (created in new(), owned exclusively by self)
-            // - This is the only place where kq is closed (Drop is called once)
-            // - After drop, self is deallocated so no double-close is possible
-            // Thread safety: Drop takes &mut self, ensuring exclusive access
-            unsafe { close(self.kq) };
+            // SAFETY: `self.kq` is owned exclusively by `self` and closed once on drop.
+            unsafe { libc::close(self.kq) };
         }
     }
 }
@@ -1995,5 +1864,51 @@ mod tests {
 
             poller.deregister(server_fd).expect("Failed to deregister");
         }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    #[test]
+    fn bsd_writable_only_deregister_and_error_receipts() {
+        use std::os::unix::io::AsRawFd;
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(std::mem::align_of::<libc::kevent>(), 4);
+            assert_eq!(std::mem::size_of::<libc::kevent>(), 32);
+        }
+
+        let mut poller = Poller::new().expect("Failed to create poller");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind");
+        let addr = listener.local_addr().expect("Failed to get address");
+        let client = TcpStream::connect(addr).expect("Failed to connect");
+        client.set_nonblocking(true).expect("Failed to set nonblocking");
+        let (server, _) = listener.accept().expect("Failed to accept");
+        server.set_nonblocking(true).expect("Failed to set nonblocking");
+        let fd = server.as_raw_fd();
+
+        poller
+            .register(fd, 7, Interest::WRITABLE)
+            .expect("register writable");
+        poller.deregister(fd).expect("deregister writable-only");
+        poller.deregister(fd).expect("double deregister must ignore ENOENT");
+
+        let mut events = Vec::new();
+        poller
+            .poll(Some(Duration::from_millis(20)), &mut events)
+            .expect("poll after deregister");
+        assert!(
+            events.iter().all(|e| e.token != 7),
+            "writable-only fd must emit no residual events after deregister"
+        );
+
+        let err = poller
+            .register(-1, 9, Interest::READABLE)
+            .expect_err("invalid fd must fail EV_ADD receipt");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 }

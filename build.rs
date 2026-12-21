@@ -19,6 +19,8 @@ fn main() {
     // `docsrs` is a well-known cfg name, but declare it explicitly so the
     // `unexpected_cfgs` lint stays quiet across toolchains.
     println!("cargo:rustc-check-cfg=cfg(docsrs)");
+    println!("cargo:rustc-check-cfg=cfg(kani)");
+    println!("cargo:rustc-check-cfg=cfg(verus_keep_ghost)");
 
     // ffmpeg-sys-next (`links = "ffmpeg"`) publishes one `cargo:KEY=VALUE`
     // metadata entry per probed FFmpeg version / API macro, and Cargo hands

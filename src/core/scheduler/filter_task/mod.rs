@@ -58,9 +58,9 @@ use ffmpeg_sys_next::{
     av_buffer_replace, av_buffersink_get_ch_layout, av_buffersink_get_color_range,
     av_buffersink_get_colorspace, av_buffersink_get_format, av_channel_layout_check,
     av_channel_layout_compare, av_channel_layout_copy, av_channel_layout_describe_bprint,
-    av_channel_layout_uninit, av_dict_iterate, avfilter_graph_segment_apply,
+    av_dict_iterate, avfilter_graph_segment_apply,
     avfilter_graph_segment_create_filters, avfilter_graph_segment_free,
-    avfilter_graph_segment_parse, AVChannelLayout, AVChannelLayout__bindgen_ty_1, AVChannelOrder,
+    avfilter_graph_segment_parse, AVChannelLayout,
     AVFilterGraphSegment, AVFILTER_FLAG_HWDEVICE, AVFILTER_FLAG_METADATA_ONLY, AV_FRAME_FLAG_KEY,
 };
 #[cfg(ffmpeg_8_0)]
@@ -133,9 +133,10 @@ pub(crate) fn filter_graph_init(
 
     let mut ofps = Vec::with_capacity(output_len);
     for i in 0..output_len {
+        let opts = std::mem::replace(&mut filter_graph.outputs[i].opts, OutputFilterOptions::new());
         let output_filter_parameter = OutputFilterParameter::new(
             filter_graph.outputs[i].media_type,
-            filter_graph.outputs[i].opts.clone(),
+            opts,
             filter_graph.outputs[i].take_dst(),
             filter_graph.outputs[i].fg_input_index,
             filter_graph.outputs[i].finished_flag_list.clone(),
@@ -695,7 +696,7 @@ struct InputFilterParameter {
     color_range: AVColorRange,
     sample_rate: i32,
     #[cfg(not(docsrs))]
-    ch_layout: AVChannelLayout,
+    ch_layout: crate::core::context::output_filter::OwnedChannelLayout,
     displaymatrix_present: bool,
     displaymatrix_applied: bool,
     displaymatrix: [i32; 9],
@@ -749,12 +750,7 @@ impl InputFilterParameter {
             color_range: AVColorRange::AVCOL_RANGE_UNSPECIFIED,
             sample_rate: 0,
             #[cfg(not(docsrs))]
-            ch_layout: AVChannelLayout {
-                order: AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC,
-                nb_channels: 0,
-                u: AVChannelLayout__bindgen_ty_1 { mask: 0 },
-                opaque: null_mut(),
-            },
+            ch_layout: crate::core::context::output_filter::OwnedChannelLayout::new_unspec(),
             displaymatrix_present: false,
             displaymatrix_applied: false,
             displaymatrix: [0; 9],
@@ -888,9 +884,7 @@ fn free_input_filter_resources(ifps: &mut Vec<InputFilterParameter>) {
         // Custom channel layouts allocated by av_channel_layout_copy. The
         // field itself is gated the same way (docs.rs builds stub it out).
         #[cfg(not(docsrs))]
-        unsafe {
-            ffmpeg_sys_next::av_channel_layout_uninit(&mut input_filter_parameter.ch_layout)
-        };
+        input_filter_parameter.ch_layout.reset_uninit();
     }
 }
 

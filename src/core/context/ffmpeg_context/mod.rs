@@ -47,7 +47,7 @@ use ffmpeg_sys_next::AVMediaType::{
 use ffmpeg_sys_next::AVPixelFormat::AV_PIX_FMT_NONE;
 use ffmpeg_sys_next::AVSampleFormat::AV_SAMPLE_FMT_NONE;
 use ffmpeg_sys_next::{
-    av_add_q, av_channel_layout_default, av_codec_get_id, av_codec_get_tag2, av_freep,
+    av_add_q, av_codec_get_id, av_codec_get_tag2,
     av_get_exact_bits_per_sample, av_get_pix_fmt, av_guess_codec, av_guess_format,
     av_guess_frame_rate, av_inv_q, av_malloc, av_rescale_q, av_seek_frame, avcodec_alloc_context3,
     avcodec_descriptor_get, avcodec_descriptor_get_by_name, avcodec_find_encoder,

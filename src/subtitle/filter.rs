@@ -204,25 +204,22 @@ impl SubtitleFilter {
         let dims = (width, height);
         let sample = spec.sample;
         let preps = &scratch.preps;
-        let tasks = &scratch.tasks;
+        let tasks = &mut scratch.tasks;
+        let mut ran_parallel = false;
         if parallel {
             if let Some((group_a, group_b)) = split_tasks(tasks) {
                 let (pool_a, pool_b) = (&mut scratch.pool_a, &mut scratch.pool_b);
                 std::thread::scope(|s| {
-                    // Group A (the first plane — luma) on the spawned
-                    // thread, the remaining planes inline: one spawn per
-                    // frame. `split_tasks` verified the groups' byte
-                    // ranges are disjoint, so the two workers never touch
-                    // the same memory; per-plane compositing order is
-                    // preserved because every plane lives entirely inside
-                    // one group and each worker walks overlays in order.
                     s.spawn(move || blend_task_group(group_a, images, preps, sample, dims, pool_a));
                     blend_task_group(group_b, images, preps, sample, dims, pool_b);
                 });
-                return;
+                ran_parallel = true;
             }
         }
-        blend_task_group(tasks, images, preps, sample, dims, &mut scratch.pool_a);
+        if !ran_parallel {
+            blend_task_group(tasks, images, preps, sample, dims, &mut scratch.pool_a);
+        }
+        scratch.tasks.clear();
     }
 }
 
@@ -283,28 +280,32 @@ unsafe fn collect_comp_tasks(
 ) {
     tasks.clear();
     for (source, placement) in spec.comps {
-        let plane_w = (width + (1usize << placement.hsub) - 1) >> placement.hsub;
-        let plane_h = (height + (1usize << placement.vsub) - 1) >> placement.vsub;
+        let Ok(plane_w) = crate::core::plane_layout::ceil_rshift(width, placement.hsub) else {
+            continue;
+        };
+        let Ok(plane_h) = crate::core::plane_layout::ceil_rshift(height, placement.vsub) else {
+            continue;
+        };
         let linesize = (*frame).linesize[placement.plane];
         let data = (*frame).data[placement.plane];
-        if linesize <= 0 || data.is_null() || plane_w == 0 || plane_h == 0 {
+        if data.is_null() {
             continue;
         }
-        let linesize = linesize as usize;
+        let Ok(layout) = crate::core::plane_layout::PlaneLayout::validate_component_view(
+            plane_w,
+            plane_h,
+            placement.offset,
+            placement.pixel_step,
+            spec.sample.bytes(),
+            linesize as isize,
+        ) else {
+            continue;
+        };
         tasks.push(CompTask {
             plane: placement.plane,
             data: data.add(placement.offset),
-            // View length relative to the offset-advanced pointer, ending
-            // at the component's LAST SAMPLE:
-            //   linesize*(plane_h-1) + (plane_w-1)*pixel_step + sample_bytes.
-            // The trailing interleave bytes after that sample belong to
-            // sibling components (or don't exist on tight buffers); the
-            // kernels never touch them (`row_len` ends at the last sample
-            // too). `plane_w`/`plane_h` are >= 1 past the guard above.
-            len: linesize * (plane_h - 1)
-                + (plane_w - 1) * placement.pixel_step
-                + spec.sample.bytes(),
-            linesize,
+            len: layout.tight_byte_len,
+            linesize: linesize as usize,
             pixel_step: placement.pixel_step,
             source: *source,
             hsub: placement.hsub,
@@ -339,7 +340,6 @@ struct OverlayPrep {
 
 /// One component's blend work over one frame, described by raw plane
 /// geometry so component groups can cross the `thread::scope` boundary.
-#[derive(Clone, Copy)]
 struct CompTask {
     /// AVFrame plane index (drives the group split only).
     plane: usize,
@@ -357,15 +357,11 @@ struct CompTask {
     vsub: u32,
 }
 
-/// SAFETY: a `CompTask` only describes a byte range inside an AVFrame that
-/// `filter_frame` exclusively owns after `av_frame_make_writable`; the
-/// bytes are touched exclusively through [`CompTask::view`] under its
-/// contract (one live view at a time per worker, and byte-disjoint task
-/// groups across workers — enforced by [`split_tasks`] before any spawn).
+// SAFETY: a `CompTask` only describes a byte range inside an AVFrame that
+// `filter_frame` exclusively owns after `av_frame_make_writable`; the
+// bytes are touched exclusively through `CompTask::view(&mut self)` under
+// byte-disjoint groups across workers enforced by `split_tasks`.
 unsafe impl Send for CompTask {}
-/// SAFETY: shared references expose only the plain-data fields; all writes
-/// go through [`CompTask::view`] under the same contract as `Send` above.
-unsafe impl Sync for CompTask {}
 
 impl CompTask {
     /// Materializes the writable component view.
@@ -377,7 +373,7 @@ impl CompTask {
     /// workers, [`split_tasks`] verified the groups byte-disjoint. The
     /// backing frame outlives the view (it is owned by the running
     /// `filter_frame` call).
-    unsafe fn view(&self) -> PlaneView<'_> {
+    unsafe fn view(&mut self) -> PlaneView<'_> {
         PlaneView {
             data: std::slice::from_raw_parts_mut(self.data, self.len),
             linesize: self.linesize,
@@ -399,7 +395,7 @@ impl FusedRgb {
     /// # Safety
     /// Same contract as [`CompTask::view`]; the fused range is the union
     /// of the three component ranges inside one plane allocation.
-    unsafe fn view(&self) -> PlaneView<'_> {
+    unsafe fn view(&mut self) -> PlaneView<'_> {
         self.view_task.view()
     }
 }
@@ -445,15 +441,24 @@ fn fused_packed_rgb(tasks: &[CompTask], sample: SampleFormat) -> Option<FusedRgb
         if off >= step {
             return None;
         }
+        let end = off.checked_add(t.len)?;
+        if end > isize::MAX as usize {
+            return None;
+        }
         offsets[i] = off;
         sources[i] = t.source;
-        len = len.max(off + t.len);
+        len = len.max(end);
     }
     Some(FusedRgb {
         view_task: CompTask {
+            plane: base.plane,
             data: base.data,
             len,
-            ..*base
+            linesize: base.linesize,
+            pixel_step: base.pixel_step,
+            source: base.source,
+            hsub: base.hsub,
+            vsub: base.vsub,
         },
         offsets,
         sources,
@@ -462,20 +467,25 @@ fn fused_packed_rgb(tasks: &[CompTask], sample: SampleFormat) -> Option<FusedRgb
 
 /// Splits tasks into (components on the first plane, the rest) for the
 /// two-thread blend. `None` when the split is impossible: fewer than two
-/// planes touched (packed RGB, gray) or any byte overlap between the groups
-/// (never true for the layout table, but checked so the unsafe plane split
-/// can never alias).
-fn split_tasks(tasks: &[CompTask]) -> Option<(&[CompTask], &[CompTask])> {
+/// planes touched (packed RGB, gray), any address overflow, or any byte
+/// overlap between the groups.
+fn split_tasks(tasks: &mut [CompTask]) -> Option<(&mut [CompTask], &mut [CompTask])> {
     let first_plane = tasks.first()?.plane;
     let split = tasks.iter().position(|task| task.plane != first_plane)?;
-    let (a, b) = tasks.split_at(split);
+    let (a, b) = tasks.split_at_mut(split);
     if b.iter().any(|task| task.plane == first_plane) {
         return None;
     }
     let disjoint = a.iter().all(|ta| {
+        let a0 = ta.data as usize;
+        let Some(a1) = a0.checked_add(ta.len) else {
+            return false;
+        };
         b.iter().all(|tb| {
-            let (a0, a1) = (ta.data as usize, ta.data as usize + ta.len);
-            let (b0, b1) = (tb.data as usize, tb.data as usize + tb.len);
+            let b0 = tb.data as usize;
+            let Some(b1) = b0.checked_add(tb.len) else {
+                return false;
+            };
             a1 <= b0 || b1 <= a0
         })
     });
@@ -488,21 +498,16 @@ fn split_tasks(tasks: &[CompTask]) -> Option<(&[CompTask], &[CompTask])> {
 /// order is a per-plane contract and every plane lives entirely inside one
 /// group, so both call shapes produce identical bytes.
 fn blend_task_group(
-    tasks: &[CompTask],
+    tasks: &mut [CompTask],
     images: &[OverlayImage<'_>],
     preps: &[OverlayPrep],
     sample: SampleFormat,
     (width, height): (usize, usize),
     pool: &mut Vec<u16>,
 ) {
-    // Packed-RGB fusion: when this group is exactly the three interleaved
-    // U8 color components of one packed plane, each overlay's mask is
-    // traversed once and all three samples per covered pixel blend in that
-    // pass, instead of three independent strided passes over the same rows
-    // (same detect-once/apply-many idea as the chroma pooling below). A
-    // packed-RGB group is single-plane, so `split_tasks` never carries it
-    // into the parallel split — this only ever runs on the serial path.
-    if let Some(fused) = fused_packed_rgb(tasks, sample) {
+    if let Some(mut fused) = fused_packed_rgb(tasks, sample) {
+        let sources = fused.sources;
+        let offsets = fused.offsets;
         for (overlay, prep) in images.iter().zip(preps) {
             if prep.alpha == 0 {
                 continue;
@@ -516,21 +521,17 @@ fn blend_task_group(
                 height,
                 overlay,
                 [
-                    prep.src[fused.sources[0]],
-                    prep.src[fused.sources[1]],
-                    prep.src[fused.sources[2]],
+                    prep.src[sources[0]],
+                    prep.src[sources[1]],
+                    prep.src[sources[2]],
                 ],
-                fused.offsets,
+                offsets,
                 prep.alpha,
             );
         }
         return;
     }
 
-    // When this group carries exactly two h2-subsampled components
-    // (4:2:0/4:2:2 planar, NV12/NV21, P010 chroma) and the two-phase route
-    // is preferred for the sample width, each node's mask is pooled ONCE
-    // and applied to both components instead of re-pooling per component.
     let mut pooled = [usize::MAX; 2];
     let mut pooled_count = 0usize;
     for (index, task) in tasks.iter().enumerate() {
@@ -555,25 +556,22 @@ fn blend_task_group(
                 blend::pool_sums_h2(width, height, overlay, tasks[pooled[0]].vsub, pool)
             {
                 for &index in &pooled {
-                    let task = &tasks[index];
+                    let task = &mut tasks[index];
+                    let src = prep.src[task.source];
                     // SAFETY: views live one at a time inside this worker;
                     // other workers' tasks are byte-disjoint (split_tasks).
                     let mut plane = unsafe { task.view() };
-                    blend::blend_pooled_from_sums(
-                        &mut plane,
-                        pool,
-                        rect,
-                        prep.src[task.source],
-                        prep.alpha,
-                        sample,
-                    );
+                    blend::blend_pooled_from_sums(&mut plane, pool, rect, src, prep.alpha, sample);
                 }
             }
         }
-        for (index, task) in tasks.iter().enumerate() {
+        for (index, task) in tasks.iter_mut().enumerate() {
             if share_pooling && (index == pooled[0] || index == pooled[1]) {
                 continue;
             }
+            let src = prep.src[task.source];
+            let hsub = task.hsub;
+            let vsub = task.vsub;
             // SAFETY: views live one at a time inside this worker; other
             // workers' tasks are byte-disjoint (split_tasks).
             let mut plane = unsafe { task.view() };
@@ -582,10 +580,10 @@ fn blend_task_group(
                 width,
                 height,
                 overlay,
-                prep.src[task.source],
+                src,
                 prep.alpha,
-                task.hsub,
-                task.vsub,
+                hsub,
+                vsub,
                 sample,
             );
         }
@@ -1287,12 +1285,12 @@ mod tests {
                     fused_packed_rgb(&tasks, spec.sample).is_some(),
                     "{format:?} must take the fused packed-RGB path"
                 );
-                blend_task_group(&tasks, &images, &preps, spec.sample, dims, &mut pool);
+                blend_task_group(&mut tasks, &images, &preps, spec.sample, dims, &mut pool);
 
                 collect_comp_tasks(reference, spec, dims, &mut tasks);
-                for task in &tasks {
+                for task in &mut tasks {
                     blend_task_group(
-                        std::slice::from_ref(task),
+                        std::slice::from_mut(task),
                         &images,
                         &preps,
                         spec.sample,
@@ -1579,29 +1577,32 @@ mod tests {
         // Planar layout: luma group + two chroma planes.
         // SAFETY: pointer arithmetic stays inside the owned buffers.
         let chroma2 = unsafe { b_ptr.add(32) };
-        let tasks = [task(0, a_ptr, 64), task(1, b_ptr, 32), task(2, chroma2, 32)];
-        let (group_a, group_b) = split_tasks(&tasks).expect("planar split");
+        let mut tasks = [task(0, a_ptr, 64), task(1, b_ptr, 32), task(2, chroma2, 32)];
+        let (group_a, group_b) = split_tasks(&mut tasks).expect("planar split");
         assert_eq!((group_a.len(), group_b.len()), (1, 2));
 
         // Packed RGB: everything on plane 0 -> no split.
         // SAFETY: as above.
         let (rgb1, rgb2) = unsafe { (a_ptr.add(1), a_ptr.add(2)) };
-        let tasks = [task(0, a_ptr, 62), task(0, rgb1, 62), task(0, rgb2, 62)];
-        assert!(split_tasks(&tasks).is_none());
+        let mut tasks = [task(0, a_ptr, 62), task(0, rgb1, 62), task(0, rgb2, 62)];
+        assert!(split_tasks(&mut tasks).is_none());
 
         // Single component (gray): no split.
-        assert!(split_tasks(&[task(0, a_ptr, 64)]).is_none());
-        assert!(split_tasks(&[]).is_none());
+        assert!(split_tasks(&mut [task(0, a_ptr, 64)]).is_none());
+        assert!(split_tasks(&mut []).is_none());
 
         // Defensive: distinct plane indices but overlapping bytes.
         // SAFETY: as above.
         let overlap = unsafe { a_ptr.add(32) };
-        let tasks = [task(0, a_ptr, 64), task(1, overlap, 32)];
-        assert!(split_tasks(&tasks).is_none());
+        let mut tasks = [task(0, a_ptr, 64), task(1, overlap, 32)];
+        assert!(split_tasks(&mut tasks).is_none());
 
         // Defensive: the first plane reappears after the split point.
-        let tasks = [task(0, a_ptr, 32), task(1, b_ptr, 32), task(0, overlap, 32)];
-        assert!(split_tasks(&tasks).is_none());
+        let mut tasks = [task(0, a_ptr, 32), task(1, b_ptr, 32), task(0, overlap, 32)];
+        assert!(split_tasks(&mut tasks).is_none());
+
+        let mut tasks = [task(0, a_ptr, usize::MAX), task(1, b_ptr, 16)];
+        assert!(split_tasks(&mut tasks).is_none());
     }
 
     fn ffmpeg_cli_has_libass() -> bool {

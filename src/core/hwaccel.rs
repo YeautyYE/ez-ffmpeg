@@ -331,13 +331,6 @@ impl Clone for HWDevice {
     }
 }
 
-// SAFETY: the AVBufferRef refcount is atomic, so the shared owning
-// reference may be moved across threads and released from whichever thread
-// drops last. (`HWDevice` is also `Sync` via its auto impl — every field
-// is `Sync`, including `Arc<OwnedDeviceRef>` through the wrapper's
-// explicit read-only `Sync`.)
-unsafe impl Send for HWDevice {}
-
 pub(crate) fn hw_device_free_all() {
     // Release the pinned filter-device handle (its context survives if a
     // consumer still holds a reference). Poison-tolerant so this atexit

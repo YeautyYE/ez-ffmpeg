@@ -1,5 +1,74 @@
 use super::config::configure_filtergraph;
 use super::*;
+use ffmpeg_sys_next::AVFrameSideData;
+
+unsafe fn read_display_matrix_checked(sd: *const AVFrameSideData) -> Option<[i32; 9]> {
+    if sd.is_null() || (*sd).data.is_null() || (*sd).size < size_of::<[i32; 9]>() {
+        return None;
+    }
+    let mut matrix = [0i32; 9];
+    std::ptr::copy_nonoverlapping(
+        (*sd).data,
+        matrix.as_mut_ptr() as *mut u8,
+        size_of::<[i32; 9]>(),
+    );
+    Some(matrix)
+}
+
+#[cfg(ffmpeg_8_0)]
+unsafe fn read_downmix_info_checked(
+    sd: *const AVFrameSideData,
+) -> Option<ffmpeg_sys_next::AVDownmixInfo> {
+    use ffmpeg_sys_next::{AVDownmixInfo, AVDownmixType};
+    use std::mem::offset_of;
+
+    if sd.is_null() || (*sd).data.is_null() || (*sd).size < size_of::<AVDownmixInfo>() {
+        return None;
+    }
+    let base = (*sd).data;
+    let raw_ty = std::ptr::read_unaligned(
+        base.add(offset_of!(AVDownmixInfo, preferred_downmix_type)) as *const u32,
+    );
+    let preferred_downmix_type = match raw_ty {
+        0 => AVDownmixType::AV_DOWNMIX_TYPE_UNKNOWN,
+        1 => AVDownmixType::AV_DOWNMIX_TYPE_LORO,
+        2 => AVDownmixType::AV_DOWNMIX_TYPE_LTRT,
+        3 => AVDownmixType::AV_DOWNMIX_TYPE_DPLII,
+        4 => AVDownmixType::AV_DOWNMIX_TYPE_NB,
+        _ => return None,
+    };
+    Some(AVDownmixInfo {
+        preferred_downmix_type,
+        center_mix_level: std::ptr::read_unaligned(
+            base.add(offset_of!(AVDownmixInfo, center_mix_level)) as *const f64,
+        ),
+        center_mix_level_ltrt: std::ptr::read_unaligned(
+            base.add(offset_of!(AVDownmixInfo, center_mix_level_ltrt)) as *const f64,
+        ),
+        surround_mix_level: std::ptr::read_unaligned(
+            base.add(offset_of!(AVDownmixInfo, surround_mix_level)) as *const f64,
+        ),
+        surround_mix_level_ltrt: std::ptr::read_unaligned(
+            base.add(offset_of!(AVDownmixInfo, surround_mix_level_ltrt)) as *const f64,
+        ),
+        lfe_mix_level: std::ptr::read_unaligned(
+            base.add(offset_of!(AVDownmixInfo, lfe_mix_level)) as *const f64,
+        ),
+    })
+}
+
+#[cfg(ffmpeg_8_0)]
+fn downmix_info_bits_eq(
+    a: &ffmpeg_sys_next::AVDownmixInfo,
+    b: &ffmpeg_sys_next::AVDownmixInfo,
+) -> bool {
+    a.preferred_downmix_type == b.preferred_downmix_type
+        && a.center_mix_level.to_bits() == b.center_mix_level.to_bits()
+        && a.center_mix_level_ltrt.to_bits() == b.center_mix_level_ltrt.to_bits()
+        && a.surround_mix_level.to_bits() == b.surround_mix_level.to_bits()
+        && a.surround_mix_level_ltrt.to_bits() == b.surround_mix_level_ltrt.to_bits()
+        && a.lfe_mix_level.to_bits() == b.lfe_mix_level.to_bits()
+}
 
 unsafe fn ifilter_has_all_input_formats(ifps: &Vec<InputFilterParameter>) -> bool {
     for ifp in ifps {
@@ -88,11 +157,10 @@ pub(super) unsafe fn fg_send_eof(
             ifp.color_range = (*ifp.opts.fallback.as_ptr()).color_range;
             ifp.time_base = (*ifp.opts.fallback.as_ptr()).time_base;
 
-            let ret = av_channel_layout_copy(
-                &mut ifp.ch_layout,
-                &(*ifp.opts.fallback.as_ptr()).ch_layout,
-            );
-            if ret < 0 {
+            let ret = ifp
+                .ch_layout
+                .copy_from(&(*ifp.opts.fallback.as_ptr()).ch_layout);
+            if let Err(ret) = ret {
                 frame_pool.release(frame_box.frame);
                 return Err(Error::FilterGraph(
                     FilterGraphOperationError::ChannelLayoutCopyError(FilterGraphError::from(ret)),
@@ -266,7 +334,8 @@ pub(super) unsafe fn fg_send_frame(
         AVMEDIA_TYPE_AUDIO => {
             if ifp.format != (*frame).format
                 || ifp.sample_rate != (*frame).sample_rate
-                || unsafe { av_channel_layout_compare(&ifp.ch_layout, &(*frame).ch_layout) } != 0
+                // SAFETY: `ifp.ch_layout` is owned by `ifp` and `(*frame).ch_layout` is live for this call.
+                || unsafe { av_channel_layout_compare(ifp.ch_layout.as_ref(), &(*frame).ch_layout) } != 0
             {
                 need_reinit |= AUDIO_CHANGED;
             }
@@ -284,35 +353,20 @@ pub(super) unsafe fn fg_send_frame(
         _ => {}
     }
 
-    // Check display matrix
     let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
-    if !sd.is_null() {
-        if !ifp.displaymatrix_present
-            || std::slice::from_raw_parts((*sd).data, size_of_val(&ifp.displaymatrix))
-                != std::slice::from_raw_parts(
-                    ifp.displaymatrix.as_ptr() as *const u8,
-                    size_of_val(&ifp.displaymatrix),
-                )
-        {
+    if let Some(matrix) = read_display_matrix_checked(sd) {
+        if !ifp.displaymatrix_present || matrix != ifp.displaymatrix {
             need_reinit |= MATRIX_CHANGED;
         }
     } else if ifp.displaymatrix_present {
         need_reinit |= MATRIX_CHANGED;
     }
 
-    // Check downmix info (FFmpeg 8+, fftools 4f9afbb1b2): aresample consumes
-    // it at graph init, so a change between frames requires a reinit.
     #[cfg(ffmpeg_8_0)]
     {
         let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DOWNMIX_INFO);
-        if !sd.is_null() {
-            if !ifp.downmixinfo_present
-                || std::slice::from_raw_parts((*sd).data, size_of_val(&ifp.downmixinfo))
-                    != std::slice::from_raw_parts(
-                        &ifp.downmixinfo as *const _ as *const u8,
-                        size_of_val(&ifp.downmixinfo),
-                    )
-            {
+        if let Some(info) = read_downmix_info_checked(sd) {
+            if !ifp.downmixinfo_present || !downmix_info_bits_eq(&info, &ifp.downmixinfo) {
                 need_reinit |= DOWNMIX_CHANGED;
             }
         } else if ifp.downmixinfo_present {
@@ -932,13 +986,11 @@ unsafe fn close_output(ofp: &mut OutputFilterParameter, frame_pool: &ObjPool<Fra
 
         (*frame.as_mut_ptr()).sample_rate = ofp.sample_rate;
 
-        if ofp.opts.ch_layout.nb_channels != 0 {
-            // Copy from the output filter's negotiated layout; copying the
-            // frame's own (empty) layout onto itself left the dummy audio
-            // frame without channels (ffmpeg_filter.c close_output copies
-            // from ofp->ch_layout).
-            let ret =
-                av_channel_layout_copy(&mut (*frame.as_mut_ptr()).ch_layout, &ofp.opts.ch_layout);
+        if ofp.opts.ch_layout.as_ref().nb_channels != 0 {
+            let ret = av_channel_layout_copy(
+                &mut (*frame.as_mut_ptr()).ch_layout,
+                ofp.opts.ch_layout.as_ref(),
+            );
             if ret < 0 {
                 return ret;
             }
@@ -1273,8 +1325,7 @@ fn ifilter_parameters_from_frame(
 
         // Set audio-specific parameters
         ifp.sample_rate = (*frame).sample_rate;
-        let ret = av_channel_layout_copy(&mut ifp.ch_layout, &(*frame).ch_layout);
-        if ret < 0 {
+        if let Err(ret) = ifp.ch_layout.copy_from(&(*frame).ch_layout) {
             error!(target: LOG_TARGET, "layout_copy error: {}", av_err2str(ret));
             return Err(Error::FilterGraph(
                 FilterGraphOperationError::ChannelLayoutCopyError(FilterGraphError::from(ret)),
@@ -1335,30 +1386,18 @@ fn ifilter_parameters_from_frame(
             }
         }
 
-        // Handle display matrix side data
         let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
-        if !sd.is_null() {
-            std::ptr::copy_nonoverlapping(
-                (*sd).data as *const i32,
-                ifp.displaymatrix.as_mut_ptr(),
-                9,
-            );
+        if let Some(matrix) = read_display_matrix_checked(sd) {
+            ifp.displaymatrix = matrix;
             ifp.displaymatrix_present = true;
         } else {
             ifp.displaymatrix_present = false;
         }
 
-        // Copy downmix-related side data to the input filter parameters so
-        // it reaches the filter chain even though it is not "global":
-        // filters like aresample need it during init, not when remixing a
-        // frame (fftools ifilter_parameters_from_frame, n8.1).
         #[cfg(ffmpeg_8_0)]
         {
             let sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DOWNMIX_INFO);
-            if !sd.is_null() {
-                // Same clone-only bound as the global loop (the downmix side-data
-                // is fixed-size but its metadata dict is not); `cloned_meta_bytes`
-                // carries over the global clones already made this reinit.
+            if let Some(info) = read_downmix_info_checked(sd) {
                 cloned_meta_bytes =
                     cloned_meta_bytes.saturating_add(av_dict_retained_bytes((*sd).metadata));
                 if cloned_meta_bytes > PRE_CONFIG_QUEUE_MAX_BYTES {
@@ -1378,11 +1417,7 @@ fn ifilter_parameters_from_frame(
                         )),
                     ));
                 }
-                std::ptr::copy_nonoverlapping(
-                    (*sd).data as *const ffmpeg_sys_next::AVDownmixInfo,
-                    &mut ifp.downmixinfo,
-                    1,
-                );
+                ifp.downmixinfo = info;
                 ifp.downmixinfo_present = true;
             } else {
                 ifp.downmixinfo_present = false;
@@ -1423,6 +1458,62 @@ mod per_output_got_frame_tests {
             0,
             Arc::from(Vec::<AtomicBool>::new()),
         )
+    }
+
+    #[test]
+    fn side_data_readers_reject_null_truncated_and_compare_downmix_bits() {
+        // SAFETY: tests null/truncated rejection with synthetic `AVFrameSideData` headers.
+        unsafe {
+            assert!(read_display_matrix_checked(std::ptr::null()).is_none());
+            let mut empty = std::mem::zeroed::<AVFrameSideData>();
+            empty.data = std::ptr::null_mut();
+            empty.size = size_of::<[i32; 9]>();
+            assert!(read_display_matrix_checked(&empty).is_none());
+
+            let mut small = [0u8; 4];
+            empty.data = small.as_mut_ptr();
+            empty.size = small.len();
+            assert!(read_display_matrix_checked(&empty).is_none());
+
+            #[cfg(ffmpeg_8_0)]
+            {
+                use ffmpeg_sys_next::{AVDownmixInfo, AVDownmixType};
+                let mut buf = vec![0xAAu8; size_of::<AVDownmixInfo>()];
+                let info = AVDownmixInfo {
+                    preferred_downmix_type: AVDownmixType::AV_DOWNMIX_TYPE_LORO,
+                    center_mix_level: 0.0,
+                    center_mix_level_ltrt: f64::NAN,
+                    surround_mix_level: 0.5,
+                    surround_mix_level_ltrt: 0.5,
+                    lfe_mix_level: 0.25,
+                };
+                std::ptr::copy_nonoverlapping(
+                    &info as *const AVDownmixInfo as *const u8,
+                    buf.as_mut_ptr(),
+                    size_of::<AVDownmixInfo>(),
+                );
+                let mut sd = std::mem::zeroed::<AVFrameSideData>();
+                sd.data = buf.as_mut_ptr();
+                sd.size = buf.len();
+                let parsed = read_downmix_info_checked(&sd).expect("valid downmix info");
+                assert!(downmix_info_bits_eq(&parsed, &info));
+
+                let mut neg_zero = info;
+                neg_zero.center_mix_level = -0.0;
+                assert!(!downmix_info_bits_eq(&parsed, &neg_zero));
+
+                let invalid_ty = 99u32;
+                std::ptr::copy_nonoverlapping(
+                    &invalid_ty as *const u32 as *const u8,
+                    buf.as_mut_ptr(),
+                    size_of::<u32>(),
+                );
+                assert!(read_downmix_info_checked(&sd).is_none());
+
+                sd.size = size_of::<AVDownmixInfo>() - 1;
+                assert!(read_downmix_info_checked(&sd).is_none());
+            }
+        }
     }
 
     #[test]

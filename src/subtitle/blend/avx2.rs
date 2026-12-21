@@ -287,6 +287,7 @@ unsafe fn blend8_u16(dst: *mut u8, coverage: __m256i, alpha_v: __m256i, src_v: _
 /// Requires AVX2; `dst.len() == sums.len()`.
 #[target_feature(enable = "avx2")]
 unsafe fn apply_row_u8(dst: &mut [u8], sums: &[u16], src: u32, alpha: u32, shift: u32) {
+    assert!(shift < 16);
     debug_assert_eq!(dst.len(), sums.len());
     let alpha_v = _mm256_set1_epi32(alpha as i32);
     let src_v = _mm256_set1_epi32(src as i32);
@@ -329,6 +330,7 @@ unsafe fn apply_row_u8(dst: &mut [u8], sums: &[u16], src: u32, alpha: u32, shift
 /// Requires AVX2; `dst.len() == sums.len() * 2`.
 #[target_feature(enable = "avx2")]
 unsafe fn apply_row_u16(dst: &mut [u8], sums: &[u16], src: u32, alpha: u32, shift: u32) {
+    assert!(shift < 16);
     debug_assert_eq!(dst.len(), sums.len() * 2);
     let alpha_v = _mm256_set1_epi32(alpha as i32);
     let src_v = _mm256_set1_epi32(src as i32);
@@ -371,9 +373,9 @@ unsafe fn apply_row_u16(dst: &mut [u8], sums: &[u16], src: u32, alpha: u32, shif
 /// `TWO_ROWS`).
 #[target_feature(enable = "avx2")]
 unsafe fn pair_sums_row<const TWO_ROWS: bool>(span: &mut [u16], top: &[u8], bot: &[u8]) {
-    debug_assert_eq!(top.len(), span.len() * 2);
+    assert_eq!(top.len(), span.len() * 2);
     if TWO_ROWS {
-        debug_assert_eq!(bot.len(), span.len() * 2);
+        assert_eq!(bot.len(), span.len() * 2);
     }
     let ones = _mm256_set1_epi8(1);
     let n = span.len();
@@ -794,6 +796,142 @@ mod tests {
                                 "sample={sample:?} pw={pw} shift={shift} alpha={alpha} src={src}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn xorshift_bytes(len: usize, state: &mut u64) -> Vec<u8> {
+        (0..len).map(|_| xorshift64(state) as u8).collect()
+    }
+
+    #[test]
+    fn avx2_differential_extremes_lanes_and_unaligned_offsets() {
+        if !enabled() {
+            eprintln!("skipping: AVX2 unavailable on this CPU");
+            return;
+        }
+        let mut state = 0xA5A5_1234_9E37_79B9u64;
+        let widths = [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65];
+        for &w in &widths {
+            let mut masks: Vec<Vec<u8>> = vec![vec![0u8; w], vec![255u8; w], xorshift_bytes(w, &mut state)];
+            for zero_len in [8usize, 16, 32, 64] {
+                if w == zero_len {
+                    masks.push(vec![0u8; zero_len]);
+                }
+            }
+            if w > 0 {
+                for lane in 0..w.min(32) {
+                    let mut single = vec![0u8; w];
+                    single[lane] = 255;
+                    masks.push(single);
+                }
+            }
+            for mask in &masks {
+                let image = OverlayImage {
+                    w,
+                    h: 1,
+                    stride: w,
+                    bitmap: mask,
+                    color: 0xFFFFFF00,
+                    dst_x: 0,
+                    dst_y: 0,
+                };
+                for align in 1usize..=31 {
+                    let linesize_u8 = w + 1;
+                    let mut exp_u8_buf = vec![0x5Au8; align + linesize_u8];
+                    let mut got_u8_buf = exp_u8_buf.clone();
+                    let rand_u8 = xorshift_bytes(w, &mut state);
+                    for &(alpha, src) in &[
+                        (0u32, 255u32),
+                        (SampleFormat::U8.alpha_fixed(255), 0u32),
+                        (SampleFormat::U8.alpha_fixed(255), 255u32),
+                    ] {
+                        exp_u8_buf[align..align + w].copy_from_slice(&rand_u8);
+                        got_u8_buf[align..align + w].copy_from_slice(&rand_u8);
+                        blend_direct::<SampleU8>(
+                            &mut PlaneView {
+                                data: &mut exp_u8_buf[align..],
+                                linesize: linesize_u8,
+                                pixel_step: 1,
+                            },
+                            &image,
+                            src,
+                            alpha,
+                            (0, 0),
+                            (0, 0),
+                            (w, 1),
+                        );
+                        // SAFETY: `enabled()` verified at test entry.
+                        unsafe {
+                            blend_direct_u8(
+                                &mut PlaneView {
+                                    data: &mut got_u8_buf[align..],
+                                    linesize: linesize_u8,
+                                    pixel_step: 1,
+                                },
+                                &image,
+                                src,
+                                alpha,
+                                (0, 0),
+                                (0, 0),
+                                (w, 1),
+                            );
+                        }
+                        assert_eq!(got_u8_buf, exp_u8_buf, "u8 w={w} align={align} alpha={alpha}");
+                    }
+
+                    let linesize_u16 = w * 2 + 1;
+                    let mut exp_u16_buf = vec![0xA5u8; align + linesize_u16];
+                    let mut got_u16_buf = exp_u16_buf.clone();
+                    let rand_u16 = xorshift_bytes(w * 2, &mut state);
+                    for &(alpha, src) in &[
+                        (0u32, 65535u32),
+                        (SampleFormat::U16Le.alpha_fixed(255), 0u32),
+                        (SampleFormat::U16Le.alpha_fixed(255), 65535u32),
+                    ] {
+                        exp_u16_buf[align..align + w * 2].copy_from_slice(&rand_u16);
+                        got_u16_buf[align..align + w * 2].copy_from_slice(&rand_u16);
+                        blend_direct::<SampleU16Le>(
+                            &mut PlaneView {
+                                data: &mut exp_u16_buf[align..],
+                                linesize: linesize_u16,
+                                pixel_step: 2,
+                            },
+                            &image,
+                            src,
+                            alpha,
+                            (0, 0),
+                            (0, 0),
+                            (w, 1),
+                        );
+                        // SAFETY: `enabled()` verified at test entry.
+                        unsafe {
+                            blend_direct_u16(
+                                &mut PlaneView {
+                                    data: &mut got_u16_buf[align..],
+                                    linesize: linesize_u16,
+                                    pixel_step: 2,
+                                },
+                                &image,
+                                src,
+                                alpha,
+                                (0, 0),
+                                (0, 0),
+                                (w, 1),
+                            );
+                        }
+                        assert_eq!(got_u16_buf, exp_u16_buf, "u16 w={w} align={align} alpha={alpha}");
                     }
                 }
             }

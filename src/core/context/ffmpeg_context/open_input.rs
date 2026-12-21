@@ -42,38 +42,34 @@ pub(super) unsafe extern "C" fn read_packet_wrapper(
     buf: *mut u8,
     buf_size: libc::c_int,
 ) -> libc::c_int {
-    // buf_size is a C int: a non-positive value must not be cast to usize
-    // (it would produce a giant slice length).
-    if buf.is_null() || buf_size <= 0 {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
+    let eio = ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
+    if opaque.is_null() {
+        return eio;
     }
 
     let context = &mut *(opaque as *mut InputOpaque);
-    if context.poisoned {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
-    }
-
-    let slice = std::slice::from_raw_parts_mut(buf, buf_size as usize);
-
-    // Contain panics across the extern "C" boundary and poison the opaque
-    // (see write_packet_wrapper).
-    let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (context.read)(slice)))
-    {
-        Ok(ret) => ret,
-        Err(payload) => {
-            context.poisoned = true;
-            crate::core::packet_sink::dispose_panic_payload(payload);
-            return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
-        }
-    };
-    // A read callback that reports more bytes than the buffer holds would make
-    // FFmpeg advance buf_end past the allocation and read out of bounds; clamp
-    // a bogus positive length to an I/O error. Negative error codes and any
-    // length within the buffer pass through unchanged.
-    if ret > buf_size {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO);
-    }
-    ret
+    let read_cb = &mut context.read;
+    crate::core::context::callback_lifecycle::dispatch_avio_call(
+        &mut context.poisoned,
+        buf.is_null() || buf_size <= 0,
+        eio,
+        || {
+            // SAFETY: `buf` is non-null and valid for `buf_size` writable bytes
+            // per AVIO contract; zeroing guarantees initialized bytes before
+            // forming `&mut [u8]` even after libavformat buffer replacement.
+            std::ptr::write_bytes(buf, 0, buf_size as usize);
+            let slice = std::slice::from_raw_parts_mut(buf, buf_size as usize);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_cb(slice))) {
+                Ok(ret) if ret > buf_size => Ok(eio),
+                Ok(ret) => Ok(ret),
+                Err(payload) => {
+                    crate::core::packet_sink::dispose_panic_payload(payload);
+                    Err(())
+                }
+            }
+        },
+    )
+    .unwrap_or_else(|e| e)
 }
 
 pub(super) unsafe extern "C" fn seek_input_packet_wrapper(
@@ -81,29 +77,32 @@ pub(super) unsafe extern "C" fn seek_input_packet_wrapper(
     offset: i64,
     whence: libc::c_int,
 ) -> i64 {
+    let eio = ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO) as i64;
+    if opaque.is_null() {
+        return eio;
+    }
     let context = &mut *(opaque as *mut InputOpaque);
-    if context.poisoned {
-        return ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO) as i64;
-    }
-
-    if let Some(seek_func) = &mut context.seek {
-        // Contain panics across the extern "C" boundary and poison the opaque
-        // (see write_packet_wrapper). A panic maps to EIO, not ESPIPE: ESPIPE
-        // means "not seekable" and lets FFmpeg fall back to non-seeking modes,
-        // which would mask the torn closure state instead of failing the job.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (*seek_func)(offset, whence)
-        })) {
-            Ok(ret) => ret,
-            Err(payload) => {
-                context.poisoned = true;
-                crate::core::packet_sink::dispose_panic_payload(payload);
-                ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::EIO) as i64
+    let seek_opt = &mut context.seek;
+    crate::core::context::callback_lifecycle::dispatch_avio_call(
+        &mut context.poisoned,
+        false,
+        eio,
+        || {
+            let Some(seek_func) = seek_opt else {
+                return Ok(ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::ESPIPE) as i64);
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (*seek_func)(offset, whence)
+            })) {
+                Ok(ret) => Ok(ret),
+                Err(payload) => {
+                    crate::core::packet_sink::dispose_panic_payload(payload);
+                    Err(())
+                }
             }
-        }
-    } else {
-        ffmpeg_sys_next::AVERROR(ffmpeg_sys_next::ESPIPE) as i64
-    }
+        },
+    )
+    .unwrap_or_else(|e| e)
 }
 
 pub(super) fn open_input_files(
@@ -296,15 +295,11 @@ unsafe fn open_input_file(
                 },
             );
             if avio_ctx.is_null() {
-                av_freep(&mut avio_ctx_buffer as *mut _ as *mut c_void);
-                // avio_alloc_context never took ownership: reclaim the Box.
-                let callback_state_panicked = crate::core::context::dispose_input_opaque_callbacks(
+                crate::core::context::rollback_input_avio_alloc_live(
+                    &mut in_fmt_ctx,
+                    &mut avio_ctx_buffer,
                     opaque as *mut InputOpaque,
                 );
-                avformat_close_input(&mut in_fmt_ctx);
-                if callback_state_panicked {
-                    panic!("custom-IO input callback state panicked during teardown");
-                }
                 return Err(OpenInputError::OutOfMemory.into());
             }
 
@@ -321,6 +316,9 @@ unsafe fn open_input_file(
                     };
                     (*in_fmt_ctx).io_open =
                         Some(crate::core::context::http_avio::reject_nested_io_open);
+                    if let Some(slot) = (*opaque.cast::<InputOpaque>()).http_failure.as_ref() {
+                        (*in_fmt_ctx).opaque = Arc::as_ptr(slot) as *mut libc::c_void;
+                    }
                     http.display_url.as_ptr()
                 } else {
                     null()
@@ -342,18 +340,17 @@ unsafe fn open_input_file(
                     unsafe { promote_http_input_error(avio_ctx, OpenInputError::from(ret).into()) };
                 #[cfg(not(feature = "http-input"))]
                 let err: Error = OpenInputError::from(ret).into();
-                // close_input first: read_close may still touch s->pb. The
-                // helper also reclaims the callback Box, which leaked here.
-                avformat_close_input(&mut in_fmt_ctx);
-                crate::core::context::free_input_opaque(avio_ctx);
+                crate::core::context::rollback_custom_input_open_live(&mut in_fmt_ctx, avio_ctx);
                 return Err(err);
             }
 
             #[cfg(feature = "http-input")]
             if input.http_avio.is_some() {
                 if let Err(e) = crate::http_input::reject_manifest_demuxer(in_fmt_ctx) {
-                    avformat_close_input(&mut in_fmt_ctx);
-                    crate::core::context::free_input_opaque(avio_ctx);
+                    crate::core::context::rollback_custom_input_open_live(
+                        &mut in_fmt_ctx,
+                        avio_ctx,
+                    );
                     return Err(e.into());
                 }
             }
@@ -361,16 +358,17 @@ unsafe fn open_input_file(
             if let Err(e) = find_stream_info_if_enabled(in_fmt_ctx, input, index) {
                 #[cfg(feature = "http-input")]
                 let e = unsafe { promote_http_input_error(avio_ctx, e) };
-                avformat_close_input(&mut in_fmt_ctx);
-                crate::core::context::free_input_opaque(avio_ctx);
+                crate::core::context::rollback_custom_input_open_live(&mut in_fmt_ctx, avio_ctx);
                 return Err(e);
             }
 
             #[cfg(feature = "http-input")]
             if input.http_avio.is_some() {
                 if let Err(e) = crate::http_input::reject_manifest_demuxer(in_fmt_ctx) {
-                    avformat_close_input(&mut in_fmt_ctx);
-                    crate::core::context::free_input_opaque(avio_ctx);
+                    crate::core::context::rollback_custom_input_open_live(
+                        &mut in_fmt_ctx,
+                        avio_ctx,
+                    );
                     return Err(e.into());
                 }
             }
@@ -388,14 +386,18 @@ unsafe fn open_input_file(
                     let wants_reposition =
                         input.start_time_us.is_some() || input.stream_loop.unwrap_or(0) != 0;
                     if wants_reposition {
-                        avformat_close_input(&mut in_fmt_ctx);
-                        crate::core::context::free_input_opaque(avio_ctx);
+                        crate::core::context::rollback_custom_input_open_live(
+                            &mut in_fmt_ctx,
+                            avio_ctx,
+                        );
                         warn!(target: LOG_TARGET, "A rawvideo callback input requested repositioning (start_time_us/stream_loop), which requires a seek callback that was not provided.");
                         return Err(OpenInputError::SeekFunctionMissing.into());
                     }
                 } else if input_requires_seek(in_fmt_ctx) {
-                    avformat_close_input(&mut in_fmt_ctx);
-                    crate::core::context::free_input_opaque(avio_ctx);
+                    crate::core::context::rollback_custom_input_open_live(
+                        &mut in_fmt_ctx,
+                        avio_ctx,
+                    );
                     warn!(target: LOG_TARGET, "The input format supports seeking, but no seek callback is provided. This may cause issues.");
                     return Err(OpenInputError::SeekFunctionMissing.into());
                 }

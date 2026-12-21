@@ -176,23 +176,13 @@ impl WgpuFrameFilterBuilder {
         self
     }
 
-    /// Experimental: hand output frames to the pipeline whose planes point
-    /// directly into the GPU readback buffer, skipping the per-frame CPU
-    /// copy into a freshly allocated AVFrame.
+    /// Retained for public API compatibility.
     ///
-    /// The readback buffer stays mapped and lent out until every reference
-    /// to the frame is dropped (typically right after encoding), then
-    /// returns to the filter for reuse. Frames are marked read-only; FFmpeg
-    /// code that needs to write them copies first (`av_frame_make_writable`).
-    ///
-    /// Trade-offs: peak GPU-visible memory grows from `frames_in_flight`
-    /// readback buffers to one per frame simultaneously alive downstream —
-    /// the pipeline channel plus whatever the encoder holds internally
-    /// (e.g. libx264's default lookahead keeps ~40 frames, so 4K output
-    /// pins ~500 MB until those frames are consumed). Downstream consumers
-    /// also read from GPU-mapped memory, which can be slower than system
-    /// RAM on discrete cards. Best suited to integrated GPUs with unified
-    /// memory and consumers that release frames promptly.
+    /// For memory safety (avoiding self-referential `wgpu::BufferView<'static>`
+    /// borrows held across asynchronous `AVBufferRef` free callbacks), both
+    /// `true` and `false` currently route output readback through the pooled
+    /// copy path (`OutputFramePool`) rather than lending out mapped GPU
+    /// staging buffers directly.
     pub fn zero_copy_readback(mut self, enabled: bool) -> Self {
         self.zero_copy_readback = enabled;
         self
@@ -541,34 +531,12 @@ impl WgpuFrameFilter {
             }
         }
 
-        let Some(PendingOutput::Gpu(mut slot)) = self.pending.remove(pos) else {
+        let Some(PendingOutput::Gpu(slot)) = self.pending.remove(pos) else {
             unreachable!("pos still points at the Gpu entry checked above");
         };
         let t_download = Instant::now();
-        let mut frame = if self.zero_copy_readback {
-            // Drop the cached direct-pack bind group only when the
-            // resources were rebuilt under it: a stale bind lent out
-            // inside the frame would pin the old `out_view` downstream,
-            // while a current-generation one is reused on the slot's next
-            // submission (no per-frame create_bind_group).
-            match self.gpu.as_ref().and_then(|g| g.resources.as_ref()) {
-                Some(res) => slot
-                    .staging
-                    .clear_direct_pack_bind_if_stale(res.resource_generation),
-                None => slot.staging.clear_direct_pack_bind(),
-            }
-            // Lend the mapped staging buffer out inside the frame; it comes
-            // back through `recycle` when the last reference drops.
-            frame_io::build_output_frame_zero_copy(
-                slot.staging,
-                &slot.geo,
-                &slot.src_props,
-                &self.recycle.0,
-            )?
-        } else {
+        let mut frame = {
             let mapped = slot.staging.buffer.slice(..).get_mapped_range();
-            // Fold the pool lookup into `built` so the staging buffer is always
-            // unmapped below, even if the pool has to be (re)built and fails.
             let built = self
                 .copy_output_pool_for(slot.geo)
                 .and_then(|pool| pool.build_frame(&mapped, &slot.src_props));
@@ -576,9 +544,6 @@ impl WgpuFrameFilter {
             slot.staging.buffer.unmap();
             let frame = built?;
 
-            // Recycle the staging buffer while it matches the current
-            // geometry; buffers from an older geometry are dropped (the pool
-            // was refilled when the resources were rebuilt).
             if let Some(res) = self.gpu.as_mut().and_then(|g| g.resources.as_mut()) {
                 if res.buf_size == slot.geo.buf_size
                     && res.staging_pool.len() < self.frames_in_flight
@@ -983,33 +948,21 @@ impl FrameFilter for WgpuFrameFilter {
         // released since the last call.
         self.drain_recycled();
 
-        if self.zero_copy_readback {
-            // Zero-copy: buffers come back only when downstream drops its
-            // frame, so pool emptiness cannot regulate (waiting on it could
-            // deadlock against a slow consumer). Cap the submitted GPU work
-            // instead and allocate staging on demand below.
-            while self.gpu_pending_count() >= self.frames_in_flight {
-                self.complete_oldest_gpu(true)?;
+        let _ = self.zero_copy_readback;
+        while self
+            .gpu
+            .as_ref()
+            .and_then(|g| g.resources.as_ref())
+            .is_some_and(|r| r.staging_pool.is_empty())
+        {
+            if self.gpu_pending_count() == 0 {
+                return Err(
+                    "WgpuFrameFilter internal error: staging pool exhausted with no \
+                     in-flight frames"
+                        .into(),
+                );
             }
-        } else {
-            // Cap in-flight work: when the staging pool is exhausted, block
-            // for the oldest result (it keeps its position in the output
-            // queue and returns its buffer to the pool).
-            while self
-                .gpu
-                .as_ref()
-                .and_then(|g| g.resources.as_ref())
-                .is_some_and(|r| r.staging_pool.is_empty())
-            {
-                if self.gpu_pending_count() == 0 {
-                    return Err(
-                        "WgpuFrameFilter internal error: staging pool exhausted with no \
-                         in-flight frames"
-                            .into(),
-                    );
-                }
-                self.complete_oldest_gpu(true)?;
-            }
+            self.complete_oldest_gpu(true)?;
         }
 
         let (mut staging, geo) = {

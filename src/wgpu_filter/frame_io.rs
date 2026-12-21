@@ -10,13 +10,15 @@ use crate::wgpu_filter::hw_interop::{self, ImportedNv12};
 use crate::wgpu_filter::params::SharedParams;
 use ffmpeg_next::Frame;
 use ffmpeg_sys_next::{
-    av_buffer_create, av_buffer_pool_get, av_buffer_pool_init, av_buffer_pool_uninit,
-    av_frame_copy_props, av_frame_get_buffer, av_hwframe_map, av_hwframe_transfer_data, av_q2d,
-    AVBufferPool, AVDRMFrameDescriptor, AVPixelFormat, AV_BUFFER_FLAG_READONLY,
-    AV_HWFRAME_MAP_READ,
+    av_buffer_pool_get, av_buffer_pool_init, av_buffer_pool_uninit, av_frame_copy_props,
+    av_frame_get_buffer, av_hwframe_map, av_hwframe_transfer_data, av_q2d, AVBufferPool,
+    AVDRMFrameDescriptor, AVPixelFormat, AV_HWFRAME_MAP_READ,
 };
+#[cfg(test)]
+use ffmpeg_sys_next::{av_buffer_create, AV_BUFFER_FLAG_READONLY};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::sync::mpsc;
 
 /// Chroma plane layout of a supported input pixel format.
@@ -172,26 +174,34 @@ fn plane_slice(
     // SAFETY: `frame` is a live frame; reading AVFrame scalar fields is sound.
     let raw = unsafe { frame.as_ptr() };
     let linesize_raw = unsafe { (*raw).linesize[index] };
-    if linesize_raw <= 0 {
-        return Err(format!(
+    let layout = crate::core::plane_layout::PlaneLayout::validate(
+        width_bytes,
+        rows,
+        linesize_raw as isize,
+        crate::core::plane_layout::NegativeStridePolicy::Reject,
+    )
+    .map_err(|err| match err {
+        crate::core::plane_layout::PlaneLayoutError::InvalidStride => format!(
             "Unsupported linesize {linesize_raw} at plane {index}: zero or negative \
              (bottom-up) strides are not supported by WgpuFrameFilter"
-        ));
-    }
+        ),
+        crate::core::plane_layout::PlaneLayoutError::StrideTooSmall => format!(
+            "Invalid linesize {linesize_raw} at plane {index}: smaller than row size {width_bytes}"
+        ),
+        crate::core::plane_layout::PlaneLayoutError::NonPositiveDimensions => {
+            format!("Invalid plane dimensions at plane {index}: rows={rows}, width_bytes={width_bytes}")
+        }
+        _ => format!("Invalid plane layout at plane {index}: byte span overflows isize"),
+    })?;
     let linesize = linesize_raw as usize;
-    if linesize < width_bytes {
-        return Err(format!(
-            "Invalid linesize {linesize} at plane {index}: smaller than row size {width_bytes}"
-        ));
-    }
     let data_ptr = unsafe { (*frame.as_ptr()).data[index] };
     if data_ptr.is_null() {
         return Err(format!("Data pointer at plane {index} is null"));
     }
-    let len = (rows - 1) * linesize + width_bytes;
+    let len = layout.tight_byte_len;
     // SAFETY: the caller validated this is a software frame; FFmpeg allocates
-    // at least `linesize * rows` bytes per plane and `len` <= that. The
-    // returned lifetime is bound to `frame`, so the slice cannot outlive it.
+    // at least `linesize * rows` bytes per plane and PlaneLayout bounds `len <= isize::MAX`.
+    // The returned lifetime is bound to `frame`, so the slice cannot outlive it.
     Ok((
         unsafe { std::slice::from_raw_parts(data_ptr, len) },
         linesize,
@@ -552,12 +562,20 @@ impl OutputFramePool {
                 (*p).linesize[2],
                 (*p).linesize[3],
             ];
-            // Rows each plane occupies in a built frame: Y is full height, the
-            // two 4:2:0 chroma planes are half height (rounded up).
+            let out_w = key.out_w as usize;
             let out_h = key.out_h as usize;
+            if out_w == 0 || out_h == 0 {
+                return Err("Output pool dimensions must be positive".to_string());
+            }
+            if pool_buffer_size > isize::MAX as usize {
+                return Err("Output pool buffer size exceeds isize::MAX".to_string());
+            }
+            let out_cw = key.out_w.div_ceil(2) as usize;
             let out_ch = key.out_h.div_ceil(2) as usize;
+            let plane_widths = [out_w, out_cw, out_cw];
             let plane_rows = [out_h, out_ch, out_ch];
             let mut plane_offset = [0usize; 3];
+            let mut plane_spans = [(0usize, 0usize); 3];
             for (i, off) in plane_offset.iter_mut().enumerate() {
                 let d = (*p).data[i];
                 if d.is_null() {
@@ -566,22 +584,38 @@ impl OutputFramePool {
                 let offset = (d as usize).checked_sub(base).ok_or_else(|| {
                     format!("Output pool template plane {i} lies before its buffer base")
                 })?;
-                // build_frame copies `linesize[i] * plane_rows[i]` bytes from
-                // `base + offset`; validate that extent fits one pooled buffer
-                // so the per-frame from_raw_parts_mut slices are provably sound
-                // regardless of the allocator's exact layout choices.
-                let stride = linesize[i].max(0) as usize;
-                let extent = stride
-                    .checked_mul(plane_rows[i])
-                    .and_then(|span| offset.checked_add(span))
+                let pl = crate::core::plane_layout::PlaneLayout::validate(
+                    plane_widths[i],
+                    plane_rows[i],
+                    linesize[i] as isize,
+                    crate::core::plane_layout::NegativeStridePolicy::Reject,
+                )
+                .map_err(|err| format!("Output pool template plane {i} invalid layout: {err:?}"))?;
+                let full_len = pl
+                    .full_stride_byte_len(isize::MAX as usize)
+                    .map_err(|err| format!("Output pool template plane {i} stride overflow: {err:?}"))?;
+                let end = offset
+                    .checked_add(full_len)
                     .ok_or_else(|| format!("Output pool template plane {i} extent overflow"))?;
-                if extent > pool_buffer_size {
+                if end > pool_buffer_size {
                     return Err(format!(
-                        "Output pool template plane {i} extent {extent} exceeds buffer size \
+                        "Output pool template plane {i} extent {end} exceeds buffer size \
                          {pool_buffer_size}"
                     ));
                 }
                 *off = offset;
+                plane_spans[i] = (offset, end);
+            }
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    let (a0, a1) = plane_spans[i];
+                    let (b0, b1) = plane_spans[j];
+                    if a1 > b0 && b1 > a0 {
+                        return Err(format!(
+                            "Output pool template planes {i} and {j} overlap"
+                        ));
+                    }
+                }
             }
             OutputFrameLayout {
                 pool_buffer_size,
@@ -590,9 +624,14 @@ impl OutputFramePool {
             }
         };
 
-        // SAFETY: passing the default alloc callback (None) makes the pool
-        // thread-safe per FFmpeg's contract; size came from the template.
-        let pool = unsafe { av_buffer_pool_init(layout.pool_buffer_size, None) };
+        // SAFETY: `av_buffer_allocz` is thread-safe and zero-initializes every
+        // newly allocated pool buffer before `from_raw_parts_mut` runs.
+        let pool = unsafe {
+            av_buffer_pool_init(
+                layout.pool_buffer_size,
+                Some(ffmpeg_sys_next::av_buffer_allocz),
+            )
+        };
         let pool =
             NonNull::new(pool).ok_or_else(|| "av_buffer_pool_init returned null".to_string())?;
         Ok(OutputFramePool { key, layout, pool })
@@ -614,9 +653,20 @@ impl OutputFramePool {
         let out_cw = geo.out_w.div_ceil(2) as usize;
         let out_ch = geo.out_h.div_ceil(2) as usize;
 
-        let y_end = geo.y_stride * out_h;
-        let u_end = y_end + geo.c_stride * out_ch;
-        let v_end = u_end + geo.c_stride * out_ch;
+        let y_end = geo
+            .y_stride
+            .checked_mul(out_h)
+            .ok_or_else(|| "Mapped Y plane size overflow".to_string())?;
+        let c_len = geo
+            .c_stride
+            .checked_mul(out_ch)
+            .ok_or_else(|| "Mapped chroma plane size overflow".to_string())?;
+        let u_end = y_end
+            .checked_add(c_len)
+            .ok_or_else(|| "Mapped U plane size overflow".to_string())?;
+        let v_end = u_end
+            .checked_add(c_len)
+            .ok_or_else(|| "Mapped V plane size overflow".to_string())?;
         if mapped.len() < v_end {
             return Err(format!(
                 "Mapped readback too small: {} bytes, need {v_end}",
@@ -642,6 +692,9 @@ impl OutputFramePool {
                 return Err("av_buffer_pool_get returned null".to_string());
             }
             let base = (*buf).data;
+            if base.is_null() || (*buf).size < self.layout.pool_buffer_size {
+                return Err("av_buffer_pool_get returned null or undersized buffer".to_string());
+            }
 
             (*p).width = geo.out_w as i32;
             (*p).height = geo.out_h as i32;
@@ -659,44 +712,22 @@ impl OutputFramePool {
                 return Err(format!("Failed to copy frame props: {}", av_err2str(ret)));
             }
             (*p).time_base = (*src.as_ptr()).time_base;
-            // copy_props carries the SOURCE frame's tags, which is not enough:
-            // the passes may have run with a different effective range than
-            // the source advertises (J-format inputs normalize the pix_fmt).
-            // The caller re-stamps `color_range` from the slot's effective
-            // flag right after this frame is handed back — keep that stamp in
-            // sync with any tag logic added here.
 
             let dst_y_stride = self.layout.linesize[0] as usize;
             let dst_u_stride = self.layout.linesize[1] as usize;
             let dst_v_stride = self.layout.linesize[2] as usize;
-            let dst_y = std::slice::from_raw_parts_mut((*p).data[0], dst_y_stride * out_h);
-            let dst_u = std::slice::from_raw_parts_mut((*p).data[1], dst_u_stride * out_ch);
-            let dst_v = std::slice::from_raw_parts_mut((*p).data[2], dst_v_stride * out_ch);
-
-            copy_plane(
-                &mapped[..y_end],
-                geo.y_stride,
-                dst_y,
-                dst_y_stride,
-                out_w,
-                out_h,
-            );
-            copy_plane(
-                &mapped[y_end..u_end],
-                geo.c_stride,
-                dst_u,
-                dst_u_stride,
-                out_cw,
-                out_ch,
-            );
-            copy_plane(
-                &mapped[u_end..v_end],
-                geo.c_stride,
-                dst_v,
-                dst_v_stride,
-                out_cw,
-                out_ch,
-            );
+            {
+                let dst_y = std::slice::from_raw_parts_mut((*p).data[0], dst_y_stride * out_h);
+                copy_plane(&mapped[..y_end], geo.y_stride, dst_y, dst_y_stride, out_w, out_h);
+            }
+            {
+                let dst_u = std::slice::from_raw_parts_mut((*p).data[1], dst_u_stride * out_ch);
+                copy_plane(&mapped[y_end..u_end], geo.c_stride, dst_u, dst_u_stride, out_cw, out_ch);
+            }
+            {
+                let dst_v = std::slice::from_raw_parts_mut((*p).data[2], dst_v_stride * out_ch);
+                copy_plane(&mapped[u_end..v_end], geo.c_stride, dst_v, dst_v_stride, out_cw, out_ch);
+            }
             Ok(out)
         }
     }
@@ -720,11 +751,13 @@ impl Drop for OutputFramePool {
 /// to the filter for reuse. The filter may already be gone by then — the
 /// send failure just lets the buffer drop entirely, which wgpu handles from
 /// any thread.
+#[cfg(test)]
 struct ZeroCopyHolder {
     staging: Option<StagingSlot>,
     recycle_tx: mpsc::Sender<StagingSlot>,
 }
 
+#[cfg(test)]
 impl Drop for ZeroCopyHolder {
     fn drop(&mut self) {
         if let Some(staging) = self.staging.take() {
@@ -734,61 +767,71 @@ impl Drop for ZeroCopyHolder {
     }
 }
 
-/// AVBuffer free callback: reclaims the [`ZeroCopyHolder`] leaked into the
-/// buffer's opaque pointer. Runs on whichever thread drops the last frame
-/// reference.
+/// AVBuffer free callback: reclaims a boxed holder leaked into `opaque`,
+/// containing panics so `wgpu` uncaptured errors cannot unwind across C.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "retained for zero-copy free contract tests while readback uses safe copy fallback")
+)]
 unsafe extern "C" fn zero_copy_free(opaque: *mut libc::c_void, _data: *mut u8) {
-    drop(Box::from_raw(opaque as *mut ZeroCopyHolder));
+    if opaque.is_null() {
+        return;
+    }
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        drop(Box::from_raw(opaque as *mut ZeroCopyHolder));
+    })) {
+        crate::core::packet_sink::dispose_panic_payload(payload);
+    }
 }
 
-/// Builds a YUV420P output frame whose planes point directly into the mapped
-/// staging buffer — no CPU copy. The buffer stays mapped and borrowed until
-/// every reference to the frame is dropped; the AVBuffer free callback then
-/// unmaps it and hands it back to the filter through `recycle_tx`.
-///
-/// The frame is marked read-only (`AV_BUFFER_FLAG_READONLY`): encoders only
-/// read their input, and any FFmpeg code that needs to write goes through
-/// `av_frame_make_writable`, which copies first.
+#[cfg(test)]
+#[expect(dead_code, reason = "kept for zero-copy tail padding and free-callback contract checks")]
 pub(crate) fn build_output_frame_zero_copy(
     staging: StagingSlot,
     geo: &OutputGeometry,
     src: &Frame,
     recycle_tx: &mpsc::Sender<StagingSlot>,
 ) -> Result<Frame, String> {
-    // The caller (complete_oldest_gpu) has already dropped a STALE cached
-    // direct-pack bind group — a zero-copy frame can outlive the current
-    // resources, and a stale bind would pin a since-rebuilt `out_view`
-    // through it. A current-generation bind stays cached so the next use
-    // of this slot skips the create_bind_group.
-
     let out_h = geo.out_h as usize;
     let out_ch = geo.out_h.div_ceil(2) as usize;
-    let y_end = geo.y_stride * out_h;
-    let u_end = y_end + geo.c_stride * out_ch;
-    let v_end = u_end + geo.c_stride * out_ch;
+    let y_end = geo
+        .y_stride
+        .checked_mul(out_h)
+        .ok_or_else(|| "Zero-copy Y plane size overflow".to_string())?;
+    let c_len = geo
+        .c_stride
+        .checked_mul(out_ch)
+        .ok_or_else(|| "Zero-copy chroma plane size overflow".to_string())?;
+    let u_end = y_end
+        .checked_add(c_len)
+        .ok_or_else(|| "Zero-copy U plane size overflow".to_string())?;
+    let v_end = u_end
+        .checked_add(c_len)
+        .ok_or_else(|| "Zero-copy V plane size overflow".to_string())?;
+    let required_bytes = v_end
+        .checked_add(16)
+        .ok_or_else(|| "Zero-copy tail padding overflow".to_string())?;
 
     let mapped = staging.buffer.slice(..).get_mapped_range();
-    if mapped.len() < v_end {
+    if mapped.len() < required_bytes {
         drop(mapped);
         staging.buffer.unmap();
         let _ = recycle_tx.send(staging);
-        return Err(format!("Mapped readback too small: need {v_end} bytes"));
+        return Err(format!(
+            "Mapped readback too small for frame + 16B tail padding: need {required_bytes} bytes"
+        ));
     }
     let base = mapped.as_ptr() as *mut u8;
     drop(mapped);
-    // `base` stays valid: the buffer remains mapped until the holder unmaps
-    // it in the free callback, and `get_mapped_range` of a whole-buffer map
-    // is stable across calls.
 
     let holder = Box::new(ZeroCopyHolder {
         staging: Some(staging),
         recycle_tx: recycle_tx.clone(),
     });
 
-    // SAFETY: `out` is freshly allocated. The AVBuffer wraps the mapped
-    // range; FFmpeg frees it exactly once through `zero_copy_free`, which
-    // reclaims the holder. On the error path below the holder is still owned
-    // by the Box and cleans up through its Drop.
+    // SAFETY: `out` is freshly allocated and `AVBuffer` owns `holder_ptr` until
+    // `zero_copy_free` runs once on final unref; errors drop `holder_ptr` or `out`.
     unsafe {
         let mut out = Frame::empty();
         let p = out.as_mut_ptr();
@@ -821,10 +864,22 @@ pub(crate) fn build_output_frame_zero_copy(
 
         let ret = av_frame_copy_props(p, src.as_ptr());
         if ret < 0 {
-            // Dropping `out` releases buf[0] and thus the holder.
             return Err(format!("Failed to copy frame props: {}", av_err2str(ret)));
         }
         (*p).time_base = (*src.as_ptr()).time_base;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod zero_copy_safety_tests {
+    use super::*;
+
+    #[test]
+    fn zero_copy_free_ignores_null_opaque() {
+        // SAFETY: null opaque must return immediately without dereferencing.
+        unsafe {
+            zero_copy_free(std::ptr::null_mut(), std::ptr::null_mut());
+        }
     }
 }

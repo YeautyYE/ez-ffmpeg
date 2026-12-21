@@ -351,13 +351,22 @@ pub(crate) unsafe extern "C" fn reject_nested_io_open(
     _flags: c_int,
     _options: *mut *mut ffmpeg_sys_next::AVDictionary,
 ) -> c_int {
-    if !format.is_null() {
-        crate::core::context::record_http_input_failure(
-            (*format).pb,
-            HttpInputError::NestedResourceUnsupported,
-        );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !format.is_null() {
+            crate::core::context::record_http_input_failure_from_fmt_opaque(
+                (*format).opaque,
+                HttpInputError::NestedResourceUnsupported,
+            );
+        }
+        AVERROR(EPERM)
+    }));
+    match result {
+        Ok(ret) => ret,
+        Err(payload) => {
+            crate::core::packet_sink::dispose_panic_payload(payload);
+            AVERROR(EPERM)
+        }
     }
-    AVERROR(EPERM)
 }
 
 #[cfg(test)]

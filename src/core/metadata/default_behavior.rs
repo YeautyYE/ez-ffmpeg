@@ -109,9 +109,13 @@ pub unsafe fn copy_metadata_default(
     }
 
     // 2. Copy stream metadata from corresponding input streams
-    if !skip_stream_copy && output_stream_count > 0 && !output_ref.streams.is_null() {
-        let output_streams =
-            std::slice::from_raw_parts_mut(output_ref.streams, output_stream_count);
+    if !skip_stream_copy && output_stream_count > 0 {
+        let Some(output_streams) = crate::core::ffi_slice::slice_from_raw_parts(
+            output_ref.streams,
+            output_stream_count,
+        ) else {
+            return Ok(());
+        };
 
         for (output_idx, (input_file_idx, input_stream_idx)) in stream_input_mapping {
             let output_idx = *output_idx;
@@ -146,8 +150,12 @@ pub unsafe fn copy_metadata_default(
             }
             let output_stream = &mut *output_stream_ptr;
 
-            let input_streams =
-                std::slice::from_raw_parts(input_ref.streams, input_ref.nb_streams as usize);
+            let Some(input_streams) = crate::core::ffi_slice::slice_from_raw_parts(
+                input_ref.streams,
+                input_ref.nb_streams as usize,
+            ) else {
+                continue;
+            };
             let input_stream_ptr = input_streams[input_stream_idx];
             if input_stream_ptr.is_null() {
                 continue;
@@ -229,7 +237,12 @@ pub unsafe fn copy_chapters_from_input(
     let start_time = mux_start_time_us.unwrap_or(0);
     let recording_time = mux_recording_time_us.unwrap_or(i64::MAX);
 
-    let chapters = std::slice::from_raw_parts(input_ref.chapters, input_ref.nb_chapters as usize);
+    let Some(chapters) = crate::core::ffi_slice::slice_from_raw_parts(
+        input_ref.chapters,
+        input_ref.nb_chapters as usize,
+    ) else {
+        return Ok(());
+    };
 
     for &chapter_ptr in chapters {
         if chapter_ptr.is_null() {

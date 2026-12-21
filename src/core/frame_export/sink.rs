@@ -394,24 +394,25 @@ unsafe fn pack_bytes(
         return Err("frame export: packed plane pointer is null".into());
     }
     let linesize = (*p).linesize[0] as isize;
-    let linesize_abs = linesize.unsigned_abs();
-    if linesize_abs < row_bytes {
-        return Err(format!(
-            "frame export: linesize {linesize} smaller than {row_bytes} packed row bytes"
-        )
-        .into());
-    }
-    // Bound the source footprint so `row as isize * linesize` cannot overflow
-    // `isize` (a real risk only on 32-bit targets, where a frame this large could
-    // not be allocated anyway, but the pointer arithmetic must stay defined).
-    let src_footprint = h
-        .saturating_sub(1)
-        .checked_mul(linesize_abs)
-        .and_then(|x| x.checked_add(row_bytes))
-        .ok_or_else(|| -> FrameFilterError { "frame export: source footprint overflow".into() })?;
-    if src_footprint > isize::MAX as usize {
-        return Err("frame export: source footprint exceeds isize::MAX".into());
-    }
+    let layout = crate::core::plane_layout::PlaneLayout::validate(
+        row_bytes,
+        h,
+        linesize,
+        crate::core::plane_layout::NegativeStridePolicy::Allow,
+    )
+    .map_err(|err| -> FrameFilterError {
+        match err {
+            crate::core::plane_layout::PlaneLayoutError::StrideTooSmall
+            | crate::core::plane_layout::PlaneLayoutError::InvalidStride => format!(
+                "frame export: linesize {linesize} smaller than {row_bytes} packed row bytes"
+            )
+            .into(),
+            crate::core::plane_layout::PlaneLayoutError::AddressRangeExceedsLimit => {
+                "frame export: source footprint exceeds isize::MAX".into()
+            }
+            _ => "frame export: source footprint overflow".into(),
+        }
+    })?;
 
     // Recycled-or-fresh EMPTY buffer with `total` capacity: rows are appended
     // into reserved capacity, so no zero pass ever touches the payload (the
@@ -419,12 +420,14 @@ unsafe fn pack_bytes(
     let mut out = pool.take(total);
     debug_assert!(out.is_empty() && out.capacity() >= total);
     for row in 0..h {
+        let row_off = layout
+            .row_offset(row)
+            .ok_or_else(|| -> FrameFilterError { "frame export: row offset overflow".into() })?;
         // With negative linesize, data[0] points to the top row and lower rows
         // sit at lower addresses; `base + row*linesize` walks them top-down.
-        let src_row = base.offset(row as isize * linesize);
-        // SAFETY: `src_row` starts one packed row; the linesize check above
-        // guarantees at least `row_bytes` readable bytes there and the
-        // `src_footprint` bound keeps every offset inside the plane.
+        let src_row = base.offset(row_off);
+        // SAFETY: `src_row` starts one packed row; PlaneLayout verified
+        // `|linesize| >= row_bytes` and bounded every row offset within isize::MAX.
         let src = std::slice::from_raw_parts(src_row, row_bytes);
         // Never reallocates (capacity >= total); appends exactly `row_bytes`.
         out.extend_from_slice(src);

@@ -922,15 +922,22 @@ enum RowLayout {
 }
 
 fn row_layout(linesize: i32, width: i32, bytes_per_pixel: i32) -> Result<RowLayout, String> {
-    let row_bytes = width * bytes_per_pixel;
-    if linesize < row_bytes {
+    if width <= 0 || bytes_per_pixel <= 0 {
+        return Err(format!(
+            "invalid row dimensions width={width}, bytes_per_pixel={bytes_per_pixel}"
+        ));
+    }
+    let row_bytes = (width as i64)
+        .checked_mul(bytes_per_pixel as i64)
+        .ok_or_else(|| format!("row size overflow for width={width}, bpp={bytes_per_pixel}"))?;
+    if (linesize as i64) < row_bytes {
         // A stride shorter than one row of pixels cannot hold the picture;
         // slicing by it would run past the buffer end row by row.
         return Err(format!(
             "linesize {linesize} is shorter than a row of {width} pixels ({row_bytes} bytes)"
         ));
     }
-    Ok(if linesize == row_bytes {
+    Ok(if (linesize as i64) == row_bytes {
         RowLayout::Tight
     } else if linesize % bytes_per_pixel == 0 {
         RowLayout::RowLength(linesize / bytes_per_pixel)
@@ -979,13 +986,24 @@ unsafe fn frame_plane(frame: *const AVFrame, index: usize) -> Result<(*mut u8, u
         if desc.is_null() {
             return Err(format!("No descriptor for pixel format {fmt:?}"));
         }
-        let shift = (*desc).log2_chroma_h as usize;
-        ((height as usize) + (1 << shift) - 1) >> shift
+        let shift = (*desc).log2_chroma_h as u32;
+        crate::core::plane_layout::ceil_rshift(height as usize, shift)
+            .map_err(|_| format!("Invalid chroma height for pixel format {fmt:?}"))?
     } else {
         height as usize
     };
 
-    Ok((data_ptr, linesize * rows))
+    let layout = crate::core::plane_layout::PlaneLayout::validate(
+        1,
+        rows,
+        linesize as isize,
+        crate::core::plane_layout::NegativeStridePolicy::Reject,
+    )
+    .map_err(|_| format!("Invalid linesize {} at index {}", linesize, index))?;
+    let full_len = layout
+        .full_stride_byte_len(isize::MAX as usize)
+        .map_err(|_| format!("Plane byte length overflow for linesize {linesize}, rows {rows}"))?;
+    Ok((data_ptr, full_len))
 }
 
 /// Shared view of a frame plane, for reading pixels (GL upload).

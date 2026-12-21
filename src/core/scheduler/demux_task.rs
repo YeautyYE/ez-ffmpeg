@@ -33,13 +33,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Prefer a typed HTTP AVIO failure over a generic `av_read_frame` errno.
-fn demux_read_frame_error(in_fmt_ctx: *mut AVFormatContext, ret: i32) -> crate::error::Error {
+fn demux_read_frame_error(in_fmt_ctx: &crate::raw::FormatContext, ret: i32) -> crate::error::Error {
     #[cfg(feature = "http-input")]
     {
-        if !in_fmt_ctx.is_null() {
-            // SAFETY: `in_fmt_ctx` is the demuxer's live format context; `pb`
-            // is either null or this crate's custom-input AVIO.
-            let pb = unsafe { (*in_fmt_ctx).pb };
+        if in_fmt_ctx.is_custom_io() {
+            // SAFETY: `is_custom_io()` guarantees `pb` was created by this crate
+            // with `InputOpaque` when non-null.
+            let pb = unsafe { (*in_fmt_ctx.as_ptr()).pb };
             if let Some(err) = unsafe { crate::core::context::take_http_input_failure(pb) } {
                 return crate::error::Error::from(err);
             }
@@ -269,7 +269,7 @@ pub(crate) fn demux_init(
                             set_scheduler_error(
                                 &scheduler_status,
                                 &scheduler_result,
-                                demux_read_frame_error(in_fmt_ctx.as_ptr(), ret),
+                                demux_read_frame_error(&in_fmt_ctx, ret),
                             );
                         }
 
@@ -1074,10 +1074,6 @@ struct DemuxerParameter {
     dst_mux_gate: Vec<Option<CopyMuxHandle>>,
 }
 
-// SAFETY: all raw pointers live in DemuxStreamParameter (see its SAFETY
-// comment) and the demuxer thread owns the value exclusively; the channel
-// senders are Send by themselves. Sync is intentionally NOT implemented.
-unsafe impl Send for DemuxerParameter {}
 impl DemuxerParameter {
     fn new(demux: &mut Demuxer) -> Self {
         let dsts = demux.take_dsts();

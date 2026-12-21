@@ -39,6 +39,9 @@ pub(crate) const DEFAULT_CUSTOM_IO_BUFFER_SIZE: usize = 64 * 1024;
 #[cfg(feature = "http-input")]
 pub(crate) mod http_avio;
 
+pub(crate) mod callback_lifecycle;
+pub(in crate::core::context) mod ffi_lifecycle;
+
 /// Shared state behind the AVIO interrupt callbacks (fftools installs
 /// decode_interrupt_cb on inputs and outputs, ffmpeg_mux_init.c:3326,3371).
 ///
@@ -91,31 +94,17 @@ impl InterruptState {
 
     fn should_interrupt_output(&self) -> bool {
         let status = self.scheduler_status.load(Ordering::Acquire);
-        if status == crate::core::scheduler::ffmpeg_scheduler::STATUS_ABORT {
-            return true;
-        }
-        if status != crate::core::scheduler::ffmpeg_scheduler::STATUS_END {
-            return false;
-        }
-        if self.finalizing_outputs.load(Ordering::Acquire) > 0 {
-            // A trailer (e.g. a faststart moov rewrite) is in flight somewhere
-            // on this scheduler; only abort() may cut output I/O now. Checked
-            // BEFORE the grace CAS so the clock does not even start while a
-            // finalize is running; once the last guard drops, a still-blocked
-            // OTHER output starts its grace normally.
-            return false;
-        }
+        let finalizing = self.finalizing_outputs.load(Ordering::Acquire);
         let now = unsafe { av_gettime_relative() };
-        let start = match self.end_grace_start_us.compare_exchange(
-            0,
+        callback_lifecycle::should_interrupt_output_at(
+            status,
+            crate::core::scheduler::ffmpeg_scheduler::STATUS_ABORT,
+            crate::core::scheduler::ffmpeg_scheduler::STATUS_END,
+            finalizing,
+            &self.end_grace_start_us,
             now,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => now,
-            Err(previous) => previous,
-        };
-        now - start > OUTPUT_END_GRACE_US
+            OUTPUT_END_GRACE_US,
+        )
     }
 }
 
@@ -133,10 +122,12 @@ impl Drop for OutputFinalizeGuard {
 }
 
 /// # Safety
-/// `opaque` must point to an `InterruptState` that outlives every
-/// AVFormatContext carrying this callback (the owning FfmpegContext holds the
-/// Arc and outlives all worker threads).
+/// `opaque` must be null or point to an `InterruptState` that outlives every
+/// AVFormatContext carrying this callback until close returns and workers drain.
 pub(crate) unsafe extern "C" fn input_interrupt_cb(opaque: *mut c_void) -> libc::c_int {
+    if opaque.is_null() {
+        return 1;
+    }
     let state = &*(opaque as *const InterruptState);
     state.should_interrupt_input() as libc::c_int
 }
@@ -144,6 +135,9 @@ pub(crate) unsafe extern "C" fn input_interrupt_cb(opaque: *mut c_void) -> libc:
 /// # Safety
 /// Same contract as [`input_interrupt_cb`].
 pub(crate) unsafe extern "C" fn output_interrupt_cb(opaque: *mut c_void) -> libc::c_int {
+    if opaque.is_null() {
+        return 1;
+    }
     let state = &*(opaque as *const InterruptState);
     let interrupt = state.should_interrupt_output();
     // This callback runs on the muxer's own thread, inside the retry loop
@@ -424,7 +418,7 @@ impl Drop for CodecContext {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub(crate) struct Stream {
     pub(crate) inner: *mut AVStream,
 }
@@ -511,8 +505,14 @@ impl SideDataList {
 
     #[cfg(ffmpeg_8_0)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = *const AVFrameSideData> + '_ {
-        (0..self.count)
-            .map(|i| unsafe { *self.entries.offset(i as isize) as *const AVFrameSideData })
+        let count = usize::try_from(self.count).unwrap_or(0);
+        // SAFETY: `self.entries` is owned by `SideDataList` and contains `self.count`
+        // initialized pointers when `count > 0`; `slice_from_raw_parts` rejects null,
+        // overflow, and > `isize::MAX` byte spans.
+        let slice = unsafe {
+            crate::core::ffi_slice::slice_from_raw_parts(self.entries, count).unwrap_or(&[])
+        };
+        slice.iter().map(|&p| p as *const AVFrameSideData)
     }
 }
 
@@ -574,39 +574,255 @@ pub(crate) struct PacketData {
     pub(crate) is_copy: bool,
 }
 
-pub(crate) fn out_fmt_ctx_free(out_fmt_ctx: *mut AVFormatContext, is_set_write_callback: bool) {
-    if out_fmt_ctx.is_null() {
-        return;
+pub(in crate::core::context) struct LiveInputOps;
+
+impl ffi_lifecycle::FfiFormatAvioOps for LiveInputOps {
+    type FmtHandle = *mut AVFormatContext;
+    type AvioHandle = *mut AVIOContext;
+    type BufHandle = *mut c_void;
+    type OpaqueHandle = *mut InputOpaque;
+
+    fn fmt_is_null(&self, fmt: Self::FmtHandle) -> bool {
+        fmt.is_null()
     }
-    unsafe {
-        let custom_io_teardown_panic = if is_set_write_callback {
-            // Detach pb before reclaiming it, then retain a callback-state
-            // teardown panic until the owning format context is also freed.
-            // free_output_opaque suppresses its stable panic when this function
-            // is already running during an unwind.
-            let avio_ctx = (*out_fmt_ctx).pb;
-            (*out_fmt_ctx).pb = null_mut();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                free_output_opaque(avio_ctx)
-            }))
-            .err()
-        } else if (*(*out_fmt_ctx).oformat).flags & AVFMT_NOFILE == 0 {
-            // AVFMT_NOFILE lives on the *output format* flags, not the context flags
-            // (where the same bit 0x1 is AVFMT_FLAG_GENPTS). Reading it off the
-            // context could skip avio_closep and leak the pb when GENPTS is set.
-            let mut pb = (*out_fmt_ctx).pb;
-            if !pb.is_null() {
-                avio_closep(&mut pb);
-            }
-            None
-        } else {
-            None
-        };
-        avformat_free_context(out_fmt_ctx);
-        if let Some(payload) = custom_io_teardown_panic {
-            std::panic::resume_unwind(payload);
+
+    fn avio_is_null(&self, avio: Self::AvioHandle) -> bool {
+        avio.is_null()
+    }
+
+    fn fmt_pb(&self, fmt: Self::FmtHandle) -> Self::AvioHandle {
+        // SAFETY: caller guarantees `fmt` is non-null and live when invoked from shared teardown.
+        unsafe { (*fmt).pb }
+    }
+
+    fn fmt_take_pb(&mut self, fmt: Self::FmtHandle) -> Self::AvioHandle {
+        // SAFETY: caller guarantees exclusive access to a live `AVFormatContext`.
+        unsafe {
+            let pb = (*fmt).pb;
+            (*fmt).pb = null_mut();
+            pb
         }
     }
+
+    fn fmt_is_oformat_nofile(&self, _fmt: Self::FmtHandle) -> bool {
+        true
+    }
+
+    fn avformat_close_input(&mut self, fmt: &mut Self::FmtHandle) {
+        // SAFETY: `fmt` is either null (no-op per libavformat/avformat.h:2570) or owned here.
+        unsafe { avformat_close_input(fmt) };
+    }
+
+    fn avformat_free_context(&mut self, fmt: Self::FmtHandle) {
+        // SAFETY: caller transfers sole ownership of `fmt`.
+        unsafe { avformat_free_context(fmt) };
+    }
+
+    fn avio_closep_fmt_pb(&mut self, fmt: Self::FmtHandle) {
+        // SAFETY: caller guarantees `fmt` is a live output context with optional file-backed `pb`.
+        unsafe {
+            if !(*fmt).pb.is_null() {
+                avio_closep(&mut (*fmt).pb);
+            }
+        }
+    }
+
+    fn avio_take_opaque(&mut self, avio: Self::AvioHandle) -> Self::OpaqueHandle {
+        // SAFETY: caller guarantees exclusive ownership of a live custom-input `AVIOContext`.
+        unsafe {
+            let opaque_ptr = (*avio).opaque as *mut InputOpaque;
+            (*avio).opaque = null_mut();
+            opaque_ptr
+        }
+    }
+
+    fn av_freep_avio_buffer(&mut self, avio: Self::AvioHandle) {
+        // SAFETY: `(*avio).buffer` holds the current buffer per libavformat/avio.h:381-383.
+        unsafe {
+            if !(*avio).buffer.is_null() {
+                av_freep(&mut (*avio).buffer as *mut _ as *mut c_void);
+            }
+        }
+    }
+
+    fn avio_context_free(&mut self, avio: &mut Self::AvioHandle) {
+        // SAFETY: buffer and opaque have already been reclaimed; nulls `*avio`.
+        unsafe { avio_context_free(avio) };
+    }
+
+    fn av_freep_raw_buffer(&mut self, buf: &mut Self::BufHandle) {
+        // SAFETY: `buf` points to an `av_malloc` allocation not taken by `avio_alloc_context`.
+        unsafe {
+            if !buf.is_null() {
+                av_freep(buf as *mut _ as *mut c_void);
+            }
+        }
+    }
+
+    fn dispose_opaque_callbacks(&mut self, opaque: Self::OpaqueHandle) -> bool {
+        // SAFETY: `opaque` is exclusively owned by this teardown path or null.
+        unsafe { dispose_input_opaque_callbacks(opaque) }
+    }
+}
+
+pub(in crate::core::context) struct LiveOutputOps;
+
+impl ffi_lifecycle::FfiFormatAvioOps for LiveOutputOps {
+    type FmtHandle = *mut AVFormatContext;
+    type AvioHandle = *mut AVIOContext;
+    type BufHandle = *mut c_void;
+    type OpaqueHandle = *mut OutputOpaque;
+
+    fn fmt_is_null(&self, fmt: Self::FmtHandle) -> bool {
+        fmt.is_null()
+    }
+
+    fn avio_is_null(&self, avio: Self::AvioHandle) -> bool {
+        avio.is_null()
+    }
+
+    fn fmt_pb(&self, fmt: Self::FmtHandle) -> Self::AvioHandle {
+        // SAFETY: caller guarantees `fmt` is non-null and live.
+        unsafe { (*fmt).pb }
+    }
+
+    fn fmt_take_pb(&mut self, fmt: Self::FmtHandle) -> Self::AvioHandle {
+        // SAFETY: caller guarantees exclusive access to a live `AVFormatContext`.
+        unsafe {
+            let pb = (*fmt).pb;
+            (*fmt).pb = null_mut();
+            pb
+        }
+    }
+
+    fn fmt_is_oformat_nofile(&self, fmt: Self::FmtHandle) -> bool {
+        // SAFETY: output contexts allocated by avformat_alloc_output_context2 carry a valid `oformat`.
+        unsafe { (*(*fmt).oformat).flags & AVFMT_NOFILE != 0 }
+    }
+
+    fn avformat_close_input(&mut self, fmt: &mut Self::FmtHandle) {
+        // SAFETY: `fmt` is null or owned by the caller.
+        unsafe { avformat_close_input(fmt) };
+    }
+
+    fn avformat_free_context(&mut self, fmt: Self::FmtHandle) {
+        // SAFETY: caller transfers sole ownership of `fmt`.
+        unsafe { avformat_free_context(fmt) };
+    }
+
+    fn avio_closep_fmt_pb(&mut self, fmt: Self::FmtHandle) {
+        // SAFETY: matches upstream fftools `avio_closep(&oc->pb)` and clears `(*fmt).pb`.
+        unsafe {
+            if !(*fmt).pb.is_null() {
+                avio_closep(&mut (*fmt).pb);
+            }
+        }
+    }
+
+    fn avio_take_opaque(&mut self, avio: Self::AvioHandle) -> Self::OpaqueHandle {
+        // SAFETY: caller guarantees exclusive ownership of a live custom-output `AVIOContext`.
+        unsafe {
+            let opaque_ptr = (*avio).opaque as *mut OutputOpaque;
+            (*avio).opaque = null_mut();
+            opaque_ptr
+        }
+    }
+
+    fn av_freep_avio_buffer(&mut self, avio: Self::AvioHandle) {
+        // SAFETY: `(*avio).buffer` holds the current buffer per libavformat/avio.h:381-383.
+        unsafe {
+            if !(*avio).buffer.is_null() {
+                av_freep(&mut (*avio).buffer as *mut _ as *mut c_void);
+            }
+        }
+    }
+
+    fn avio_context_free(&mut self, avio: &mut Self::AvioHandle) {
+        // SAFETY: buffer and opaque have already been reclaimed; nulls `*avio`.
+        unsafe { avio_context_free(avio) };
+    }
+
+    fn av_freep_raw_buffer(&mut self, buf: &mut Self::BufHandle) {
+        // SAFETY: `buf` points to an `av_malloc` allocation not taken by `avio_alloc_context`.
+        unsafe {
+            if !buf.is_null() {
+                av_freep(buf as *mut _ as *mut c_void);
+            }
+        }
+    }
+
+    fn dispose_opaque_callbacks(&mut self, opaque: Self::OpaqueHandle) -> bool {
+        // SAFETY: `opaque` is exclusively owned by this teardown path or null.
+        unsafe { dispose_output_opaque_callbacks(opaque) }
+    }
+}
+
+pub(in crate::core::context) fn rollback_custom_input_open_live(
+    in_fmt_ctx: &mut *mut AVFormatContext,
+    avio_ctx: *mut AVIOContext,
+) {
+    let mut ops = LiveInputOps;
+    let should_repanic = ffi_lifecycle::rollback_custom_input_open(
+        &mut ops,
+        in_fmt_ctx,
+        avio_ctx,
+        std::thread::panicking(),
+    );
+    assert!(
+        !should_repanic,
+        "custom-IO input callback state panicked during teardown"
+    );
+}
+
+pub(in crate::core::context) fn rollback_input_avio_alloc_live(
+    in_fmt_ctx: &mut *mut AVFormatContext,
+    raw_buf: &mut *mut c_void,
+    opaque: *mut InputOpaque,
+) {
+    let mut ops = LiveInputOps;
+    let should_repanic = ffi_lifecycle::rollback_avio_alloc_failure(
+        &mut ops,
+        Some(in_fmt_ctx),
+        raw_buf,
+        opaque,
+        std::thread::panicking(),
+    );
+    assert!(
+        !should_repanic,
+        "custom-IO input callback state panicked during teardown"
+    );
+}
+
+pub(in crate::core::context) fn rollback_output_avio_alloc_live(
+    raw_buf: &mut *mut c_void,
+    opaque: *mut OutputOpaque,
+) {
+    let mut ops = LiveOutputOps;
+    let should_repanic = ffi_lifecycle::rollback_avio_alloc_failure(
+        &mut ops,
+        None,
+        raw_buf,
+        opaque,
+        std::thread::panicking(),
+    );
+    assert!(
+        !should_repanic,
+        "custom-IO output callback state panicked during teardown"
+    );
+}
+
+pub(crate) fn out_fmt_ctx_free(out_fmt_ctx: *mut AVFormatContext, is_set_write_callback: bool) {
+    let mut ops = LiveOutputOps;
+    let should_repanic = ffi_lifecycle::teardown_output_format_ctx(
+        &mut ops,
+        out_fmt_ctx,
+        is_set_write_callback,
+        std::thread::panicking(),
+    );
+    assert!(
+        !should_repanic,
+        "custom-IO output callback state panicked during teardown"
+    );
 }
 
 /// Reports whether a custom input AVIO callback panicked and poisoned its state.
@@ -644,25 +860,22 @@ pub(crate) unsafe fn take_http_input_failure(
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Record a nested-resource rejection on the parent custom-input AVIO.
+/// Record a nested-resource rejection using the inherited `AVFormatContext.opaque`
+/// slot (`libavformat/avformat.h:1916-1920`).
 ///
 /// # Safety
-/// Same as [`input_custom_io_is_poisoned`].
+/// `fmt_opaque` must be null or a pointer created via `Arc::as_ptr` from the
+/// `InputOpaque::http_failure` slot whose owning `InputOpaque` outlives the
+/// format context close.
 #[cfg(feature = "http-input")]
-pub(crate) unsafe fn record_http_input_failure(
-    avio_ctx: *mut AVIOContext,
+pub(crate) unsafe fn record_http_input_failure_from_fmt_opaque(
+    fmt_opaque: *mut c_void,
     err: crate::http_input::HttpInputError,
 ) {
-    if avio_ctx.is_null() {
+    if fmt_opaque.is_null() {
         return;
     }
-    let opaque_ptr = (*avio_ctx).opaque as *mut InputOpaque;
-    if opaque_ptr.is_null() {
-        return;
-    }
-    let Some(slot) = (*opaque_ptr).http_failure.as_ref() else {
-        return;
-    };
+    let slot = &*(fmt_opaque as *const std::sync::Mutex<Option<crate::http_input::HttpInputError>>);
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Some(err);
@@ -731,68 +944,37 @@ unsafe fn dispose_input_opaque_callbacks(opaque_ptr: *mut InputOpaque) -> bool {
     panicked
 }
 
-pub(crate) unsafe fn free_output_opaque(mut avio_ctx: *mut AVIOContext) {
-    if avio_ctx.is_null() {
-        return;
-    }
-
-    let already_panicking = std::thread::panicking();
-    let mut callback_state_panicked = false;
-    let opaque_ptr = (*avio_ctx).opaque as *mut OutputOpaque;
-    (*avio_ctx).opaque = null_mut();
-    callback_state_panicked |= dispose_output_opaque_callbacks(opaque_ptr);
-
-    if !(*avio_ctx).buffer.is_null() {
-        av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut c_void);
-    }
-    avio_context_free(&mut avio_ctx);
-
-    // A destructor panic on a healthy path is a worker failure, but every
-    // callback box and native allocation must be reclaimed before publishing
-    // it. During an existing unwind the original panic remains authoritative.
-    if callback_state_panicked && !already_panicking {
-        panic!("custom-IO output callback state panicked during teardown");
-    }
+pub(crate) unsafe fn free_output_opaque(avio_ctx: *mut AVIOContext) {
+    let mut ops = LiveOutputOps;
+    let should_repanic = ffi_lifecycle::teardown_avio(&mut ops, avio_ctx, std::thread::panicking());
+    assert!(
+        !should_repanic,
+        "custom-IO output callback state panicked during teardown"
+    );
 }
 
-pub(crate) fn in_fmt_ctx_free(mut in_fmt_ctx: *mut AVFormatContext, is_set_read_callback: bool) {
-    if in_fmt_ctx.is_null() {
-        return;
-    }
-    unsafe {
-        // Close the input FIRST: the demuxer's read_close may still touch
-        // s->pb (the official custom-IO example frees the AVIOContext only
-        // after avformat_close_input). With AVFMT_FLAG_CUSTOM_IO the close
-        // leaves pb alone, so capture it beforehand and free it after.
-        let avio_ctx = if is_set_read_callback {
-            (*in_fmt_ctx).pb
-        } else {
-            null_mut()
-        };
-        avformat_close_input(&mut in_fmt_ctx);
-        free_input_opaque(avio_ctx);
-    }
+pub(crate) fn in_fmt_ctx_free(in_fmt_ctx: *mut AVFormatContext, is_set_read_callback: bool) {
+    let mut ops = LiveInputOps;
+    let should_repanic = ffi_lifecycle::teardown_input_format_ctx(
+        &mut ops,
+        in_fmt_ctx,
+        is_set_read_callback,
+        std::thread::panicking(),
+    );
+    assert!(
+        !should_repanic,
+        "custom-IO input callback state panicked during teardown"
+    );
 }
 
-pub(crate) unsafe fn free_input_opaque(mut avio_ctx: *mut AVIOContext) {
-    if avio_ctx.is_null() {
-        return;
-    }
-
-    let already_panicking = std::thread::panicking();
-    let mut callback_state_panicked = false;
-    let opaque_ptr = (*avio_ctx).opaque as *mut InputOpaque;
-    (*avio_ctx).opaque = null_mut();
-    callback_state_panicked |= dispose_input_opaque_callbacks(opaque_ptr);
-
-    if !(*avio_ctx).buffer.is_null() {
-        av_freep(&mut (*avio_ctx).buffer as *mut _ as *mut c_void);
-    }
-    avio_context_free(&mut avio_ctx);
-
-    if callback_state_panicked && !already_panicking {
-        panic!("custom-IO input callback state panicked during teardown");
-    }
+#[cfg(test)]
+pub(crate) unsafe fn free_input_opaque(avio_ctx: *mut AVIOContext) {
+    let mut ops = LiveInputOps;
+    let should_repanic = ffi_lifecycle::teardown_avio(&mut ops, avio_ctx, std::thread::panicking());
+    assert!(
+        !should_repanic,
+        "custom-IO input callback state panicked during teardown"
+    );
 }
 
 /// RAII guard for a partially-initialized `AVFormatContext` (input or output).
@@ -1053,7 +1235,8 @@ mod tests {
             }));
             let avio = test_avio(opaque.cast(), 0);
             let mut fmt = std::mem::MaybeUninit::<AVFormatContext>::zeroed();
-            (*fmt.as_mut_ptr()).pb = avio;
+            (*fmt.as_mut_ptr()).pb = std::ptr::null_mut();
+            (*fmt.as_mut_ptr()).opaque = Arc::as_ptr(&slot) as *mut c_void;
             let ret = http_avio::reject_nested_io_open(
                 fmt.as_mut_ptr(),
                 std::ptr::null_mut(),

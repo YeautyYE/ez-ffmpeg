@@ -174,7 +174,7 @@ pub(crate) fn enc_init(
     // verbatim encode path byte-for-byte.
     let enc_sync = enc_stream.take_sync_queue();
 
-    let stream_box = enc_stream.stream;
+    let stream_box = enc_stream.stream.clone();
     let stream_index = enc_stream.stream_index;
 
     let encoder_name = unsafe {

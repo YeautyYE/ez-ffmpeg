@@ -276,13 +276,11 @@ impl StreamInfo {
 /// # Safety
 /// The caller must ensure `codecpar` points into a live `AVStream`.
 unsafe fn display_matrix_rotation(codecpar: &ffmpeg_sys_next::AVCodecParameters) -> Option<i32> {
-    if codecpar.coded_side_data.is_null() || codecpar.nb_coded_side_data <= 0 {
+    let elems = usize::try_from(codecpar.nb_coded_side_data).ok()?;
+    let side_data = crate::core::ffi_slice::slice_from_raw_parts(codecpar.coded_side_data, elems)?;
+    if side_data.is_empty() {
         return None;
     }
-    let side_data = std::slice::from_raw_parts(
-        codecpar.coded_side_data,
-        codecpar.nb_coded_side_data as usize,
-    );
     crate::core::display::rotation_from_side_data(side_data)
 }
 

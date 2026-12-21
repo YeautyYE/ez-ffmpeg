@@ -33,20 +33,31 @@ impl<'a> Iterator for SideDataIter<'a> {
         if self.index >= self.pkt.side_data_elems {
             return None;
         }
-        // SAFETY: index < side_data_elems, upheld by the constructor contract.
-        let entry = unsafe { &*self.pkt.side_data.add(self.index as usize) };
+        let Ok(elems) = usize::try_from(self.pkt.side_data_elems) else {
+            return Some(Err("negative side_data_elems".to_string()));
+        };
+        // SAFETY: `self.pkt.side_data` backs `elems` entries per the AVPacket contract.
+        let Some(entries) =
+            (unsafe { crate::core::ffi_slice::slice_from_raw_parts(self.pkt.side_data, elems) })
+        else {
+            return Some(Err(format!(
+                "packet side_data table is null or exceeds isize::MAX ({elems} elems)"
+            )));
+        };
+        let entry = &entries[self.index as usize];
         self.index += 1;
         if entry.size == 0 {
             return Some(Ok((entry.type_, &[][..])));
         }
-        if entry.data.is_null() {
+        // SAFETY: non-zero `entry.size` bytes backed by `entry.data` per AVPacket contract.
+        let Some(bytes) =
+            (unsafe { crate::core::ffi_slice::slice_from_raw_parts(entry.data, entry.size) })
+        else {
             return Some(Err(format!(
-                "side data entry {:?} has a null payload with size {}",
+                "side data entry {:?} has invalid pointer/size {}",
                 entry.type_, entry.size
             )));
-        }
-        // SAFETY: non-null data of `size` bytes per the AVPacket contract.
-        let bytes = unsafe { std::slice::from_raw_parts(entry.data, entry.size) };
+        };
         Some(Ok((entry.type_, bytes)))
     }
 }
